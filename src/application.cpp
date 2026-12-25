@@ -612,6 +612,9 @@ void Application::handleAuthenticationResult(const RealSenseID::AuthenticateStat
 {
     if (status == RealSenseID::AuthenticateStatus::Success) {
         setLastAuthenticatedName(userId ? userId : "");
+        if (matrixDisplay_) {
+            matrixDisplay_->showAuthSuccess(userId ? userId : "");
+        }
         if (useMosquitto_) {
             publishDoorOpen();
         }
@@ -645,6 +648,11 @@ void Application::handleAuthenticationResult(const RealSenseID::AuthenticateStat
 
     if (isUnauthorizedResult(status)) {
         std::cout << "Authentication rejected: " << description << std::endl;
+        // Real failed authentication (Forbidden / Spoof / TooManySpoofs): show the "closing door" animation.
+        // NoFaceDetected, FaceIsNotFrontal and positioning results do not trigger it.
+        if (matrixDisplay_) {
+            matrixDisplay_->showAuthFailed();
+        }
         if (useTelegram_) {
             const std::string message = "RealSenseID::AuthenticateStatus: unauthorized person tried to access (" + description + ")";
             enqueueNotification([this, message]() { sendTelegramText(message); });

@@ -1,5 +1,6 @@
 #include "matrix_display.hpp"
 #include <array>
+#include <algorithm>
 #include <filesystem>
 #include <iomanip>
 
@@ -11,6 +12,10 @@
 #include <sstream>
 #include <thread>
 #include <vector>
+
+namespace {
+constexpr int kAnimationTickMs = 20; // render tick while animations are enabled (GIF delays are >= 30 ms)
+}
 
 namespace {
 std::string resolveFontPath(const std::string& fontFile, const std::string& fontDir)
@@ -67,6 +72,7 @@ MatrixDisplay::MatrixDisplay(const Config& config, NameProvider nameProvider)
     : config_(config), nameProvider_(std::move(nameProvider))
 {
     intervalMs_ = config_.getInt("matrix_options.update_interval_ms", 100);
+    animatedGifEnabled_ = config_.getBool("matrix_options.animated_gif", false);
 }
 
 MatrixDisplay::~MatrixDisplay()
@@ -97,11 +103,204 @@ std::string MatrixDisplay::formatTime(const std::tm& timeinfo, const char* forma
     return ss.str();
 }
 
+void MatrixDisplay::loadAnimations()
+{
+    if (!animatedGifEnabled_) {
+        return;
+    }
+    const int canvasWidth = matrix_->width();
+    const int canvasHeight = matrix_->height();
+    std::cout << "Animated GIF: canvas " << canvasWidth << "x" << canvasHeight << std::endl;
+
+    const std::string successPath = config_.getString("matrix_options.animgif_file_auth_success", "gif/fips_jumping.gif");
+    const std::string failedPath = config_.getString("matrix_options.animgif_file_auth_failed", "gif/fips_closing_door.gif");
+
+    std::string error;
+    if (loadGifAnimation(successPath, canvasWidth, canvasHeight, successAnimation_, error)) {
+        std::cout << "Animated GIF: loaded auth success animation '" << successAnimation_.path << "': "
+                  << successAnimation_.sourceFrames << " frames, " << successAnimation_.sourceWidth << "x"
+                  << successAnimation_.sourceHeight << ", duration " << successAnimation_.totalDurationMs << " ms" << std::endl;
+    } else {
+        std::cerr << "Warning: animated GIF (auth success) not loaded: " << error << "; using normal display" << std::endl;
+    }
+
+    if (loadGifAnimation(failedPath, canvasWidth, canvasHeight, failedAnimation_, error)) {
+        std::cout << "Animated GIF: loaded auth failed animation '" << failedAnimation_.path << "': "
+                  << failedAnimation_.sourceFrames << " frames, " << failedAnimation_.sourceWidth << "x"
+                  << failedAnimation_.sourceHeight << ", duration " << failedAnimation_.totalDurationMs << " ms" << std::endl;
+    } else {
+        std::cerr << "Warning: animated GIF (auth failed) not loaded: " << error << "; using normal display" << std::endl;
+    }
+}
+
+void MatrixDisplay::startAnimation(const GifAnimation* animation, const std::string& overlayName)
+{
+    if (!animatedGifEnabled_ || animation == nullptr || animation->empty()) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(animationMutex_);
+        activeAnimation_ = animation;
+        animationOverlayName_ = overlayName;
+        animationStart_ = std::chrono::steady_clock::now();
+        ++animationGeneration_;
+    }
+}
+
+void MatrixDisplay::showAuthSuccess(const std::string& userName)
+{
+    startAnimation(&successAnimation_, userName);
+}
+
+void MatrixDisplay::showAuthFailed()
+{
+    startAnimation(&failedAnimation_, "");
+}
+
+void MatrixDisplay::drawNameOverlay(const std::string& name)
+{
+    if (name.empty()) {
+        return;
+    }
+    const int canvasWidth = offscreen_->width();
+    const int canvasHeight = offscreen_->height();
+
+    // Prefer the larger font if the name fits, otherwise the narrow 4x6 font.
+    const rgb_matrix::Font* font = &font6x12_;
+    auto measure = [&](const rgb_matrix::Font& f) {
+        int width = 0;
+        for (const unsigned char c : name) {
+            width += f.CharacterWidth(c);
+        }
+        return width;
+    };
+    int textWidth = measure(font6x12_);
+    if (textWidth > canvasWidth) {
+        font = &font4x6_;
+        textWidth = measure(font4x6_);
+    }
+
+    const int stripHeight = font->height() + 2;
+    const int stripTop = canvasHeight - stripHeight;
+    const int baseline = canvasHeight - 2; // DrawText y is the baseline
+    int x = (canvasWidth - textWidth) / 2;
+    if (x < 0) {
+        x = 0;
+    }
+
+    // Dark strip behind the text keeps the name readable over any animation frame.
+    for (int y = std::max(0, stripTop); y < canvasHeight; ++y) {
+        for (int px = 0; px < canvasWidth; ++px) {
+            offscreen_->SetPixel(px, y, 0, 0, 0);
+        }
+    }
+
+    // 1px dark outline around the glyphs.
+    const rgb_matrix::Color outline(0, 0, 0);
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx != 0 || dy != 0) {
+                rgb_matrix::DrawText(offscreen_, *font, x + dx, baseline + dy, outline, nullptr, name.c_str(), 0);
+            }
+        }
+    }
+    rgb_matrix::DrawText(offscreen_, *font, x, baseline, usernameColor_, nullptr, name.c_str(), 0);
+}
+
+void MatrixDisplay::renderAnimation(std::chrono::steady_clock::time_point now)
+{
+    const GifAnimation* animation = nullptr;
+    std::string overlay;
+    std::chrono::steady_clock::time_point start;
+    uint64_t generation = 0;
+    {
+        std::lock_guard<std::mutex> lock(animationMutex_);
+        animation = activeAnimation_;
+        overlay = animationOverlayName_;
+        start = animationStart_;
+        generation = animationGeneration_;
+    }
+    if (animation == nullptr || animation->empty()) {
+        return;
+    }
+
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
+    if (elapsedMs >= animation->totalDurationMs) {
+        // One full cycle finished: hand back to the clock on the next tick.
+        std::lock_guard<std::mutex> lock(animationMutex_);
+        if (animationGeneration_ == generation) {
+            activeAnimation_ = nullptr;
+        }
+        return;
+    }
+
+    int frameIndex = 0;
+    long long acc = 0;
+    for (std::size_t i = 0; i < animation->frames.size(); ++i) {
+        acc += animation->frames[i].delayMs;
+        frameIndex = static_cast<int>(i);
+        if (elapsedMs < acc) {
+            break;
+        }
+    }
+
+    if (generation == renderedGeneration_ && frameIndex == lastAnimationFrame_) {
+        return; // same animation frame still showing
+    }
+    renderedGeneration_ = generation;
+    lastAnimationFrame_ = frameIndex;
+    animationWasActive_ = true;
+
+    const GifFrame& frame = animation->frames[static_cast<std::size_t>(frameIndex)];
+    const int w = std::min(animation->width, offscreen_->width());
+    const int h = std::min(animation->height, offscreen_->height());
+    offscreen_->Fill(0, 0, 0);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const std::size_t idx = (static_cast<std::size_t>(y) * animation->width + x) * 3;
+            offscreen_->SetPixel(x, y, frame.rgb[idx], frame.rgb[idx + 1], frame.rgb[idx + 2]);
+        }
+    }
+
+    drawNameOverlay(overlay);
+
+    offscreen_ = matrix_->SwapOnVSync(offscreen_);
+}
+
 void MatrixDisplay::render()
 {
     if (!matrix_ || !offscreen_) {
         return;
     }
+
+    if (animatedGifEnabled_) {
+        bool active = false;
+        {
+            std::lock_guard<std::mutex> lock(animationMutex_);
+            active = activeAnimation_ != nullptr;
+        }
+        if (active) {
+            renderAnimation(std::chrono::steady_clock::now());
+            // renderAnimation may have ended the animation; if it is still active, skip the clock.
+            std::lock_guard<std::mutex> lock(animationMutex_);
+            if (activeAnimation_ != nullptr) {
+                return;
+            }
+        }
+        if (animationWasActive_) {
+            // Animation just finished: force a clock redraw.
+            animationWasActive_ = false;
+            lastAnimationFrame_ = -1;
+            lastRenderedMinute_ = -1;
+            lastRenderedName_.clear();
+        }
+    }
+
+    renderClock();
+}
+
+void MatrixDisplay::renderClock()
+{
 
     auto now = std::chrono::system_clock::now();
     std::time_t in_time_t = std::chrono::system_clock::to_time_t(now);
@@ -193,6 +392,12 @@ bool MatrixDisplay::start()
         matrix_ = nullptr;
         running_.store(true, std::memory_order_release);
         return true;
+    }
+
+    loadAnimations();
+    if (animatedGifEnabled_ && (!successAnimation_.empty() || !failedAnimation_.empty()) && intervalMs_ > kAnimationTickMs) {
+        // Finer tick so per-frame GIF delays (typically 50 ms) are honoured; unchanged frames are skipped.
+        intervalMs_ = kAnimationTickMs;
     }
 
     // Force the first tick after (re)start to draw, even within the same minute.

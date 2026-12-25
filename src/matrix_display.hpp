@@ -10,11 +10,14 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "config.hpp"
+#include "gif_animation.hpp"
 #include "PeriodicExecutor.hpp"
 #include "graphics.h"
 #include "led-matrix.h"
@@ -51,8 +54,25 @@ public:
      */
     void stop();
 
+    /**
+     * @brief Play the "authentication successful" animation with the user's name overlaid.
+     *        Non-blocking; ignored when animations are disabled or not loaded.
+     */
+    void showAuthSuccess(const std::string& userName);
+
+    /**
+     * @brief Play the "authentication failed" animation.
+     *        Non-blocking; ignored when animations are disabled or not loaded.
+     */
+    void showAuthFailed();
+
 private:
     void render();
+    void renderAnimation(std::chrono::steady_clock::time_point now);
+    void renderClock();
+    void startAnimation(const GifAnimation* animation, const std::string& overlayName);
+    void loadAnimations();
+    void drawNameOverlay(const std::string& name);
     std::string formatTime(const std::tm& timeinfo, const char* format) const;
     bool loadFonts();
 
@@ -81,4 +101,17 @@ private:
     int intervalMs_ = 100;
     int lastRenderedMinute_ = -1;      // minute-of-day of the last drawn frame (-1 = nothing drawn yet)
     std::string lastRenderedName_;     // user name shown in the last drawn frame
+
+    // Animated GIF feedback (optional, matrix_options.animated_gif).
+    bool animatedGifEnabled_ = false;
+    GifAnimation successAnimation_;
+    GifAnimation failedAnimation_;
+    std::mutex animationMutex_;
+    const GifAnimation* activeAnimation_ = nullptr; // guarded by animationMutex_
+    std::string animationOverlayName_;              // guarded by animationMutex_
+    std::chrono::steady_clock::time_point animationStart_{};
+    uint64_t animationGeneration_ = 0;              // incremented on every (re)start
+    uint64_t renderedGeneration_ = 0;               // generation of the last drawn animation frame
+    int lastAnimationFrame_ = -1;
+    bool animationWasActive_ = false;               // render thread only
 };

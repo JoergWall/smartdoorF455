@@ -36,6 +36,7 @@ add_executable(${EXE_NAME}
     application.cpp
     config.cpp
     matrix_display.cpp
+    gif_animation.cpp
 )
 
 
@@ -53,6 +54,12 @@ cmake_policy(SET CMP0167 NEW)
 # Find OpenCV and define targets for core, videoio, and imgcodecs
 find_package(OpenCV REQUIRED COMPONENTS core videoio imgcodecs)
 
+# GraphicsMagick++ decodes animated GIFs (coalesced frames, per-frame delays) for the LED matrix feedback.
+find_path(GM_INCLUDE_DIR NAMES GraphicsMagick/Magick++.h PATHS /usr/include /usr/include/GraphicsMagick /usr/local/include REQUIRED)
+find_library(GM_LIBRARY NAMES GraphicsMagick++-q16 GraphicsMagick++ PATHS /usr/lib /usr/lib/aarch64-linux-gnu /usr/local/lib REQUIRED)
+find_library(GMCORE_LIBRARY NAMES GraphicsMagick-q16 GraphicsMagick PATHS /usr/lib /usr/lib/aarch64-linux-gnu /usr/local/lib REQUIRED)
+message(STATUS "GraphicsMagick++: ${GM_LIBRARY} (includes ${GM_INCLUDE_DIR})")
+
 # Find OpenSSL for encryption/TLS
 find_package(OpenSSL REQUIRED)
 
@@ -65,7 +72,7 @@ find_path(BOOST_INCLUDE_DIR NAMES boost/version.hpp PATHS /usr/include /usr/incl
 find_library(BOOST_THREAD_LIB NAMES boost_thread boost_thread-mt PATHS /usr/lib /usr/lib/aarch64-linux-gnu /usr/local/lib /usr/local/lib/aarch64-linux-gnu REQUIRED)
 find_library(BOOST_CHRONO_LIB NAMES boost_chrono boost_chrono-mt PATHS /usr/lib /usr/lib/aarch64-linux-gnu /usr/local/lib /usr/local/lib/aarch64-linux-gnu REQUIRED)
 
-target_include_directories(${EXE_NAME} PRIVATE ${BOOST_INCLUDE_DIR})
+target_include_directories(${EXE_NAME} PRIVATE ${BOOST_INCLUDE_DIR} ${GM_INCLUDE_DIR} /usr/include/GraphicsMagick)
 
 # Try to find system wiringPi library (may be provided by system)
 find_library(WIRINGPI_LIB NAMES wiringPi PATHS /usr/lib /usr/lib/aarch64-linux-gnu /usr/local/lib /usr/local/lib/aarch64-linux-gnu)
@@ -209,6 +216,8 @@ target_link_libraries(${EXE_NAME} PRIVATE
   ${OpenCV_LIBS}
     ${BOOST_THREAD_LIB}
     ${BOOST_CHRONO_LIB}
+    ${GM_LIBRARY}
+    ${GMCORE_LIBRARY}
 )
 
 install(TARGETS ${EXE_NAME} DESTINATION /usr/local/bin)

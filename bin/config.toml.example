@@ -46,6 +46,11 @@ limit_refresh_hz = 150 # integer value: cap the panel refresh rate in Hz (0 = un
                        # Without a cap the refresh thread busy-loops and consumes a full CPU core;
                        # 100..200 Hz is flicker-free and cuts CPU load substantially.
 pixel_mapper_config = "Rotate:270" # string values: "Rotate:0", "Rotate:90", "Rotate:180", "Rotate:270"
+animated_gif = true # optional: play animated GIF feedback on the LED matrix (default false if omitted)
+animgif_file_auth_success = "gif/fips_jumping.gif" # played on successful authentication, with the user's name overlaid
+animgif_file_auth_failed = "gif/fips_closing_door.gif" # played on failed authentication (Forbidden / Spoof)
+                     # Relative paths are resolved against the working directory, its parent (repo root when
+                     # started from bin/), and the executable directory and its parent.
 clock_color = [255, 255, 0] # array of int with values from 0..255
 date_color = [255, 28, 0] 
 day_color = [255, 28, 0]
