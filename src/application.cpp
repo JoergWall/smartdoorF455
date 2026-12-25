@@ -5,6 +5,9 @@
  * @file application.cpp
  * @brief Runtime implementation for the smartdoorF455 application controller.
  */
+#include <algorithm>
+#include <cctype>
+#include <csignal>
 #include <cstring>
 #include <cstdlib>
 #include <ctime>
@@ -15,6 +18,63 @@
 #include <opencv2/opencv.hpp>
 
 Application* Application::instance_ = nullptr;
+
+namespace {
+
+// RealSense ID results that mean "a face was seen but is not authorized".
+bool isUnauthorizedResult(RealSenseID::AuthenticateStatus status)
+{
+    using S = RealSenseID::AuthenticateStatus;
+    switch (status) {
+        case S::Forbidden:
+        case S::Spoof:
+        case S::TooManySpoofs:
+        case S::Spoof_2D:
+        case S::Spoof_3D:
+        case S::Spoof_LR:
+        case S::Spoof_Disparity:
+        case S::Spoof_Vision:
+        case S::Spoof_Surface:
+        case S::Spoof_Plane_Disparity:
+        case S::Spoof_2D_Right:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Device / communication problems rather than a recognition outcome.
+bool isDeviceErrorResult(RealSenseID::AuthenticateStatus status)
+{
+    using S = RealSenseID::AuthenticateStatus;
+    switch (status) {
+        case S::DeviceError:
+        case S::Failure:
+        case S::InvalidFeatures:
+        case S::Error:
+        case S::SerialError:
+        case S::SecurityError:
+        case S::VersionMismatch:
+        case S::CrcError:
+            return true;
+        default:
+            return false;
+    }
+}
+
+std::string describeAuthStatus(RealSenseID::AuthenticateStatus status)
+{
+    const char* description = RealSenseID::Description(status);
+    return description ? std::string(description) : std::to_string(static_cast<int>(status));
+}
+
+std::string toLower(std::string value)
+{
+    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return value;
+}
+
+} // namespace
 
 Application::Application()
     : authCallback_(*this)
@@ -54,6 +114,47 @@ bool Application::initialize(const std::string& configPath)
     topicDoor_ = config_.getString("mosquitto.topic_door", "");
     topicControl_ = config_.getString("mosquitto.topic_control", "");
 
+    // Sensor edge: the logs show that authentication is triggered on the falling edge
+    // (edge=1) of the pull-up wired reflex sensor; the rising edge is the person leaving.
+    // Default "falling"; "rising" and "both" (legacy behaviour) remain selectable.
+    const std::string edge = toLower(config_.getString("raspi.gpio_sensor_edge", "falling"));
+    if (edge == "falling") {
+        gpioSensorEdge_ = INT_EDGE_FALLING;
+    } else if (edge == "rising") {
+        gpioSensorEdge_ = INT_EDGE_RISING;
+    } else if (edge == "both") {
+        gpioSensorEdge_ = INT_EDGE_BOTH;
+    } else {
+        std::cerr << "Config warning: 'raspi.gpio_sensor_edge' has unknown value '" << edge
+                  << "'; using 'falling'" << std::endl;
+        gpioSensorEdge_ = INT_EDGE_FALLING;
+    }
+
+    // MQTT client id and optional credentials. [mqtt] is accepted as an alias for [mosquitto].
+    mqttClientId_ = config_.getString("mosquitto.client_id", "");
+    if (mqttClientId_.empty()) {
+        mqttClientId_ = config_.getString("mqtt.client_id", "");
+    }
+    if (mqttClientId_.empty()) {
+        mqttClientId_ = "smartdoorF455";
+    }
+    mqttUsername_ = config_.getOptionalString("mosquitto.username").value_or(
+        config_.getOptionalString("mqtt.username").value_or(""));
+    mqttPassword_ = config_.getOptionalString("mosquitto.password").value_or(
+        config_.getOptionalString("mqtt.password").value_or(""));
+
+    // Snapshot retention.
+    snapshotMaxFiles_ = config_.getInt("snapshots.max_snapshots", 200);
+    snapshotRetentionDays_ = config_.getInt("snapshots.retention_days", 0);
+    if (snapshotMaxFiles_ < 0) {
+        std::cerr << "Config warning: 'snapshots.max_snapshots' must be >= 0 (0 = unlimited); using 200" << std::endl;
+        snapshotMaxFiles_ = 200;
+    }
+    if (snapshotRetentionDays_ < 0) {
+        std::cerr << "Config warning: 'snapshots.retention_days' must be >= 0 (0 = disabled); using 0" << std::endl;
+        snapshotRetentionDays_ = 0;
+    }
+
     if (!initWiringPi()) {
         return false;
     }
@@ -75,6 +176,11 @@ bool Application::initialize(const std::string& configPath)
 
     // Start the notification worker so Telegram/snapshot I/O runs off the interrupt thread.
     notificationThread_ = std::thread([this]() { notificationWorkerLoop(); });
+
+    if (sendSnapshot_) {
+        // Apply retention to snapshots left over from previous runs.
+        enqueueNotification([this]() { cleanupSnapshots(); });
+    }
 
     return true;
 }
@@ -121,6 +227,11 @@ void Application::cleanup()
         matrixDisplay_->stop();
     }
     if (useMosquitto_ && mosq_ != nullptr) {
+        mosquitto_disconnect(mosq_);
+        if (mqttLoopStarted_) {
+            mosquitto_loop_stop(mosq_, true);
+            mqttLoopStarted_ = false;
+        }
         mosquitto_destroy(mosq_);
         mosquitto_lib_cleanup();
         mosq_ = nullptr;
@@ -147,7 +258,7 @@ bool Application::initWiringPi()
 
     pinMode(gpioSensorPin_, INPUT);
     pullUpDnControl(gpioSensorPin_, gpioSensorPull_);
-    wiringPiISR2(gpioSensorPin_, INT_EDGE_BOTH, &presenceDetectedCallback, DEBOUNCE_PERIOD_MS, nullptr);
+    wiringPiISR2(gpioSensorPin_, gpioSensorEdge_, &presenceDetectedCallback, DEBOUNCE_PERIOD_MS, nullptr);
     return true;
 }
 
@@ -185,6 +296,71 @@ bool Application::initCamera()
     return true;
 }
 
+void Application::onMqttConnect(struct mosquitto* mosq, void* userdata, int rc)
+{
+    if (userdata) {
+        static_cast<Application*>(userdata)->handleMqttConnect(mosq, rc);
+    }
+}
+
+void Application::onMqttDisconnect(struct mosquitto*, void* userdata, int rc)
+{
+    if (userdata) {
+        static_cast<Application*>(userdata)->mqttConnected_.store(false, std::memory_order_release);
+    }
+    if (rc != 0) {
+        std::cerr << "MQTT: disconnected unexpectedly (rc=" << rc << "); reconnecting automatically" << std::endl;
+    }
+}
+
+void Application::onMqttMessage(struct mosquitto*, void* userdata, const struct mosquitto_message* message)
+{
+    if (userdata) {
+        static_cast<Application*>(userdata)->handleMqttMessage(message);
+    }
+}
+
+void Application::handleMqttConnect(struct mosquitto* mosq, int rc)
+{
+    if (rc != 0) {
+        mqttConnected_.store(false, std::memory_order_release);
+        std::cerr << "MQTT: connection refused by broker (rc=" << rc << ": " << mosquitto_connack_string(rc) << ")" << std::endl;
+        return;
+    }
+
+    mqttConnected_.store(true, std::memory_order_release);
+    std::cout << "MQTT: connected to broker as '" << mqttClientId_ << "'" << std::endl;
+
+    // (Re-)subscribe on every successful connect so subscriptions survive reconnects.
+    if (!topicDoor_.empty() && mosquitto_subscribe(mosq, nullptr, topicDoor_.c_str(), 0) != MOSQ_ERR_SUCCESS) {
+        std::cerr << "MQTT: failed to subscribe to topic_door '" << topicDoor_ << "'" << std::endl;
+    }
+    if (!topicControl_.empty() && mosquitto_subscribe(mosq, nullptr, topicControl_.c_str(), 0) != MOSQ_ERR_SUCCESS) {
+        std::cerr << "MQTT: failed to subscribe to topic_control '" << topicControl_ << "'" << std::endl;
+    }
+
+    // A door-open event that could not be published while disconnected is retried once.
+    if (doorOpenPending_.exchange(false, std::memory_order_acq_rel)) {
+        std::cout << "MQTT: publishing pending door open message" << std::endl;
+        publishDoorOpen();
+    }
+}
+
+void Application::handleMqttMessage(const struct mosquitto_message* message)
+{
+    if (!message) {
+        return;
+    }
+    const std::string topic = message->topic ? message->topic : "";
+    std::string payload;
+    if (message->payload && message->payloadlen > 0) {
+        const int length = std::min(message->payloadlen, 200);
+        payload.assign(static_cast<const char*>(message->payload), static_cast<std::size_t>(length));
+    }
+    // Informational only: incoming messages (e.g. on topic_control) are logged, behaviour is unchanged.
+    std::cout << "MQTT: message on '" << topic << "': " << payload << std::endl;
+}
+
 bool Application::initMosquitto()
 {
     if (topicDoor_.empty() || topicControl_.empty()) {
@@ -193,28 +369,49 @@ bool Application::initMosquitto()
     }
 
     mosquitto_lib_init();
-    mosq_ = mosquitto_new("smartdoorF455", true, nullptr);
+    mosq_ = mosquitto_new(mqttClientId_.c_str(), true, this);
     if (!mosq_) {
         std::cerr << "Failed to create mosquitto client" << std::endl;
         return false;
     }
 
+    if (!mqttUsername_.empty()) {
+        if (mosquitto_username_pw_set(mosq_, mqttUsername_.c_str(),
+                                      mqttPassword_.empty() ? nullptr : mqttPassword_.c_str()) != MOSQ_ERR_SUCCESS) {
+            std::cerr << "Failed to set mosquitto username/password" << std::endl;
+            return false;
+        }
+    } else if (!mqttPassword_.empty()) {
+        std::cerr << "Config warning: MQTT password set without username; credentials ignored" << std::endl;
+    }
+
+    mosquitto_connect_callback_set(mosq_, &Application::onMqttConnect);
+    mosquitto_disconnect_callback_set(mosq_, &Application::onMqttDisconnect);
+    mosquitto_message_callback_set(mosq_, &Application::onMqttMessage);
+    mosquitto_reconnect_delay_set(mosq_, 1, 30, true);
+
     std::string host = config_.getString("mosquitto.host", "localhost");
     int port = config_.getInt("mosquitto.port", 1883);
     int keepalive = config_.getInt("mosquitto.keepalive", 60);
 
-    if (mosquitto_connect(mosq_, host.c_str(), port, keepalive) != MOSQ_ERR_SUCCESS) {
-        std::cerr << "Failed to connect to mosquitto broker" << std::endl;
-        return false;
+    // Asynchronous connect + network thread: the loop keeps the connection alive (keepalive),
+    // reconnects automatically with backoff and dispatches incoming messages.
+    const int connectRc = mosquitto_connect_async(mosq_, host.c_str(), port, keepalive);
+    if (connectRc != MOSQ_ERR_SUCCESS) {
+        // Do not abort startup: the door controller should keep running and retry in the background.
+        std::cerr << "MQTT: initial connect to " << host << ":" << port << " failed ("
+                  << mosquitto_strerror(connectRc) << "); will retry in background" << std::endl;
     }
 
-    if (mosquitto_subscribe(mosq_, nullptr, topicDoor_.c_str(), 0) != MOSQ_ERR_SUCCESS) {
-        std::cerr << "Failed to subscribe to mosquitto topic_door" << std::endl;
+    const int loopRc = mosquitto_loop_start(mosq_);
+    if (loopRc != MOSQ_ERR_SUCCESS) {
+        std::cerr << "Failed to start mosquitto network loop: " << mosquitto_strerror(loopRc) << std::endl;
         return false;
     }
-    if (mosquitto_subscribe(mosq_, nullptr, topicControl_.c_str(), 0) != MOSQ_ERR_SUCCESS) {
-        std::cerr << "Failed to subscribe to mosquitto topic_control" << std::endl;
-        return false;
+    mqttLoopStarted_ = true;
+
+    if (connectRc != MOSQ_ERR_SUCCESS) {
+        mosquitto_reconnect_async(mosq_);
     }
 
     return true;
@@ -238,6 +435,13 @@ bool Application::initTelegram()
     } catch (const TgBot::TgException& e) {
         std::cerr << "Error sending start message via Telegram: " << e.what() << std::endl;
         return false;
+    } catch (const std::exception& e) {
+        // e.g. boost::system::system_error when api.telegram.org cannot be resolved.
+        // Telegram is optional; the door function must still start.
+        std::cerr << "Error sending start message via Telegram (network): " << e.what()
+                  << "; continuing without start message" << std::endl;
+    } catch (...) {
+        std::cerr << "Unknown error sending start message via Telegram; continuing without start message" << std::endl;
     }
     return true;
 }
@@ -250,9 +454,13 @@ void Application::onPresenceDetected(const WPIWfiStatus& wfiStatus)
     }
 
     const auto now = std::chrono::steady_clock::now();
+    if (wfiStatus.statusOK != 1) {
+        authenticationInProgress_.store(false, std::memory_order_release);
+        return;
+    }
     if (!firstPresence_) {
-        auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - lastPresenceTime_);
-        if (wfiStatus.statusOK != 1 || elapsed.count() < waitTimeUntilReauth_) {
+        // Compare full-resolution durations; truncating to whole seconds shortened the lockout.
+        if (now - lastPresenceTime_ < std::chrono::seconds(waitTimeUntilReauth_)) {
             authenticationInProgress_.store(false, std::memory_order_release);
             return;
         }
@@ -266,7 +474,21 @@ void Application::onPresenceDetected(const WPIWfiStatus& wfiStatus)
         return;
     }
 
-    authenticator_->Authenticate(authCallback_);
+    const RealSenseID::Status authCallStatus = authenticator_->Authenticate(authCallback_);
+    if (authCallStatus != RealSenseID::Status::Ok) {
+        ++consecutiveAuthCallFailures_;
+        std::cerr << "Authenticate() failed with status " << authCallStatus
+                  << " (" << consecutiveAuthCallFailures_ << " consecutive failure(s))" << std::endl;
+        if (consecutiveAuthCallFailures_ >= AUTH_FAILURE_WARN_THRESHOLD) {
+            std::cerr << "WARNING: RealSenseID camera communication failed " << consecutiveAuthCallFailures_
+                      << " times in a row; check USB connection / camera. Restarting the service may be required."
+                      << std::endl;
+        }
+    } else if (consecutiveAuthCallFailures_ > 0) {
+        std::cout << "Authenticate() succeeded again after " << consecutiveAuthCallFailures_ << " failure(s)" << std::endl;
+        consecutiveAuthCallFailures_ = 0;
+    }
+
     if (sendSnapshot_ && useTelegram_) {
         // Offload the snapshot + Telegram upload so it never delays reauthentication.
         enqueueNotification([this]() { takeSnapshotAndSend(); });
@@ -285,12 +507,21 @@ void Application::handleAuthenticationResult(const RealSenseID::AuthenticateStat
             const std::string message = "Door opened for " + std::string(userId ? userId : "unknown");
             enqueueNotification([this, message]() { sendTelegramText(message); });
         }
-    } else {
+        return;
+    }
+
+    const std::string description = describeAuthStatus(status);
+    if (isUnauthorizedResult(status)) {
+        std::cout << "Authentication rejected: " << description << std::endl;
         if (useTelegram_) {
-            enqueueNotification([this]() {
-                sendTelegramText("RealSenseID::AuthenticateStatus: unauthorized person tried to access");
-            });
+            const std::string message = "RealSenseID::AuthenticateStatus: unauthorized person tried to access (" + description + ")";
+            enqueueNotification([this, message]() { sendTelegramText(message); });
         }
+    } else if (isDeviceErrorResult(status)) {
+        std::cerr << "Authentication failed due to device/communication error: " << description << std::endl;
+    } else {
+        // NoFaceDetected, FaceIsNotFrontal, positioning/tilt hints, mask/sunglasses, ...: not an intruder alert.
+        std::cout << "Authentication not completed: " << description << std::endl;
     }
 }
 
@@ -303,6 +534,10 @@ void Application::sendTelegramText(const std::string& message)
         bot_->getApi().sendMessage(chatId_, message);
     } catch (const TgBot::TgException& e) {
         std::cerr << "Telegram send error: " << e.what() << std::endl;
+    } catch (const std::exception& e) {
+        std::cerr << "Telegram send error (network): " << e.what() << std::endl;
+    } catch (...) {
+        std::cerr << "Telegram send error: unknown exception" << std::endl;
     }
 }
 
@@ -311,13 +546,19 @@ void Application::publishDoorOpen()
     if (!mosq_) {
         return;
     }
-    if (mosquitto_reconnect(mosq_) != MOSQ_ERR_SUCCESS) {
-        std::cerr << "Cannot reconnect to mosquitto" << std::endl;
+    // Publish on the persistent connection maintained by the mosquitto network thread.
+    // QoS 1 so the broker acknowledges delivery; no per-event reconnect.
+    const int rc = mosquitto_publish(mosq_, nullptr, topicDoor_.c_str(), 5, "open", 1, false);
+    if (rc != MOSQ_ERR_SUCCESS) {
+        doorOpenPending_.store(true, std::memory_order_release);
+        std::cerr << "Cannot publish door open message (" << mosquitto_strerror(rc)
+                  << "); will retry after reconnect" << std::endl;
+        if (rc == MOSQ_ERR_NO_CONN) {
+            mosquitto_reconnect_async(mosq_);
+        }
         return;
     }
-    if (mosquitto_publish(mosq_, nullptr, topicDoor_.c_str(), 5, "open", 0, false) != MOSQ_ERR_SUCCESS) {
-        std::cerr << "Cannot publish door open message" << std::endl;
-    }
+    doorOpenPending_.store(false, std::memory_order_release);
 }
 
 void Application::takeSnapshotAndSend()
@@ -328,28 +569,113 @@ void Application::takeSnapshotAndSend()
         return;
     }
 
-    const auto homeDir = getHomeDirectory();
     const auto snapshotDir = getSnapshotDirectory();
     if (!std::filesystem::exists(snapshotDir)) {
         std::filesystem::create_directories(snapshotDir);
     }
 
-    const std::string snapshotFile = snapshotDir + "/snapshot_" + std::to_string(std::time(nullptr)) + ".jpg";
+    const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const std::string snapshotFile = snapshotDir + "/snapshot_" + std::to_string(nowMs) + ".jpg";
     cv::Mat frame;
-    camera >> frame;
+    // The first frames of a freshly opened V4L2 camera are often empty or badly exposed.
+    for (int attempt = 0; attempt < 5 && frame.empty(); ++attempt) {
+        camera >> frame;
+    }
     if (frame.empty()) {
-        std::cerr << "Snapshot frame empty" << std::endl;
+        std::cerr << "Snapshot frame empty; no snapshot saved" << std::endl;
         return;
     }
     cv::rotate(frame, frame, cv::ROTATE_90_COUNTERCLOCKWISE);
-    cv::imwrite(snapshotFile, frame);
+
+    bool written = false;
+    try {
+        written = cv::imwrite(snapshotFile, frame);
+    } catch (const cv::Exception& e) {
+        std::cerr << "Snapshot write failed: " << e.what() << std::endl;
+    }
+    std::error_code sizeError;
+    const auto fileSize = written ? std::filesystem::file_size(snapshotFile, sizeError) : 0;
+    if (!written || sizeError || fileSize == 0) {
+        std::cerr << "Snapshot file missing or empty; discarding " << snapshotFile << std::endl;
+        std::error_code removeError;
+        std::filesystem::remove(snapshotFile, removeError);
+        return;
+    }
 
     if (bot_ && chatId_ != 0) {
         try {
             bot_->getApi().sendPhoto(chatId_, TgBot::InputFile::fromFile(snapshotFile, "image/jpeg"));
         } catch (const TgBot::TgException& e) {
             std::cerr << "Error sending Telegram photo: " << e.what() << std::endl;
+        } catch (const std::exception& e) {
+            std::cerr << "Error sending Telegram photo (network): " << e.what() << std::endl;
+        } catch (...) {
+            std::cerr << "Error sending Telegram photo: unknown exception" << std::endl;
         }
+    }
+
+    cleanupSnapshots();
+}
+
+void Application::cleanupSnapshots()
+{
+    namespace fs = std::filesystem;
+    const fs::path snapshotDir = getSnapshotDirectory();
+    std::error_code ec;
+    if (!fs::is_directory(snapshotDir, ec)) {
+        return;
+    }
+
+    struct Entry {
+        fs::path path;
+        fs::file_time_type mtime;
+    };
+    std::vector<Entry> entries;
+    const auto nowFile = fs::file_time_type::clock::now();
+    std::size_t removed = 0;
+
+    for (fs::directory_iterator it(snapshotDir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code entryError;
+        const fs::path path = it->path();
+        const std::string name = path.filename().string();
+        if (name.rfind("snapshot_", 0) != 0 || path.extension() != ".jpg") {
+            continue;
+        }
+        if (!it->is_regular_file(entryError) || entryError) {
+            continue;
+        }
+        const auto size = it->file_size(entryError);
+        const auto mtime = it->last_write_time(entryError);
+        if (entryError) {
+            continue;
+        }
+        const bool empty = size == 0;
+        const bool expired = snapshotRetentionDays_ > 0 &&
+            (nowFile - mtime) > std::chrono::hours(24 * snapshotRetentionDays_);
+        if (empty || expired) {
+            fs::remove(path, entryError);
+            if (!entryError) {
+                ++removed;
+            }
+            continue;
+        }
+        entries.push_back({path, mtime});
+    }
+
+    if (snapshotMaxFiles_ > 0 && entries.size() > static_cast<std::size_t>(snapshotMaxFiles_)) {
+        std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.mtime > b.mtime; });
+        for (std::size_t i = static_cast<std::size_t>(snapshotMaxFiles_); i < entries.size(); ++i) {
+            std::error_code removeError;
+            fs::remove(entries[i].path, removeError);
+            if (!removeError) {
+                ++removed;
+            }
+        }
+    }
+
+    if (removed > 0) {
+        std::cout << "Snapshot cleanup: removed " << removed << " file(s)" << std::endl;
     }
 }
 
@@ -387,7 +713,15 @@ void Application::notificationWorkerLoop()
             notificationQueue_.pop_front();
         }
         // Executed off the interrupt thread; blocking network/camera work is safe here.
-        task();
+        // Never let an exception escape the thread: that would call std::terminate and
+        // stop the whole door controller (seen with DNS failures: boost::system::system_error).
+        try {
+            task();
+        } catch (const std::exception& e) {
+            std::cerr << "Notification task failed: " << e.what() << std::endl;
+        } catch (...) {
+            std::cerr << "Notification task failed: unknown exception" << std::endl;
+        }
     }
 }
 

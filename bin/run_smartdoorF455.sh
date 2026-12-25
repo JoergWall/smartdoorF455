@@ -56,10 +56,20 @@ running_pids() {
         return 0
     fi
 
-    local pids
-    pids=$(pgrep -u "$(id -u)" -x "$(basename "$PROG")" || true)
-    if [ -n "$pids" ]; then
-        printf '%s\n' "$pids"
+    # Fallback when no valid PID file exists: only consider processes of this user whose
+    # executable is exactly this $PROG. Matching by process name alone would also match a
+    # different smartdoorF455 instance (e.g. the production service during the regression test).
+    local pid exe prog_real
+    prog_real=$(readlink -f "$PROG" 2>/dev/null || printf '%s' "$PROG")
+    local matched=()
+    for pid in $(pgrep -u "$(id -u)" -x "$(basename "$PROG")" || true); do
+        exe=$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)
+        if [ -n "$exe" ] && [ "$exe" = "$prog_real" ]; then
+            matched+=("$pid")
+        fi
+    done
+    if [ ${#matched[@]} -gt 0 ]; then
+        printf '%s\n' "${matched[@]}"
         return 0
     fi
     return 1

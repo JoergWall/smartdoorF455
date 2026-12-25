@@ -32,6 +32,12 @@ public:
     bool loadFile(const std::string& path, std::string& error);
 
     /**
+     * @brief Read an optional string option.
+     * @return The value if the key exists (converted to string), std::nullopt if it is absent.
+     */
+    std::optional<std::string> getOptionalString(const std::string& dottedPath) const;
+
+    /**
      * @brief Check whether a dotted configuration path exists.
      * @param dottedPath Path such as "camera.camera_rotation".
      * @return true when the path exists.

@@ -8,6 +8,9 @@ gpio_sensor_pull = 2 # int value: 0=PUD_OFF, 1=PUD_DOWN, 2=PUD_UP,
                      # needs to be pulled up (5V) or down (GND). Values are documented in WiringPI
                      # library, see https://github.com/WiringPi/WiringPi
 wait_time_until_reauthentication = 5 # wait time until next reauthentication becomes possible again in seconds
+gpio_sensor_edge = "falling" # optional: "falling" (default), "rising" or "both" (legacy behaviour).
+                     # The reflex sensor triggers authentication on the falling edge; "both" would also
+                     # start a recognition cycle when the person walks away.
 
 [mosquitto] # MQTT used for door intercommunication  
 use_mosquitto = true
@@ -17,6 +20,8 @@ keepalive = 600
 client_id = "smartdoorF455" # unique client_id
 topic_door = "siedle/exec" # topic to manage door intercommunication
 topic_control = "smartdoorF455" # topic to manage interactions like e.g. user enrollment
+# username = "" # optional: broker username (alias section [mqtt] is also accepted)
+# password = "" # optional: broker password; keep this file private (chmod 600) if set
 
 [camera] # see https://github.com/IntelRealSense/RealSenseID/blob/master/include/RealSenseID/DeviceConfig.h for camera config data
          # as this may be altered for future camera software versions
@@ -61,3 +66,6 @@ send_snapshot = true # send a photo of authentication attempts via given telegra
                      # Please, consider data privacy aspects of this parameter -
                      # especially if the image may include parts of non-private property
                      # or if General Data Protection Regulation (GDPR) rules may be violated.
+[snapshots] # optional: snapshot retention (snapshots are stored in ~/smartdoorF455/snapshots)
+max_snapshots = 200 # keep only the newest N snapshot files (0 = unlimited)
+retention_days = 0 # additionally delete snapshots older than N days (0 = disabled)

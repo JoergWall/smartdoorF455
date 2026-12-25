@@ -1,0 +1,26 @@
+[Unit]
+Description=smartdoorF455 face-authentication door opener (Intel RealSense ID F455)
+Documentation=https://github.com/JoergWall/smartdoorF455
+After=network-online.target
+Wants=network-online.target
+# Allow unlimited restart attempts (e.g. camera not yet enumerated after power loss)
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=joerg
+Group=joerg
+WorkingDirectory=/home/joerg/smartdoorF455/bin
+ExecStart=/home/joerg/smartdoorF455/bin/smartdoorF455 /home/joerg/smartdoorF455/bin/config.toml
+Restart=on-failure
+RestartSec=5
+# Real-time priority for the LED matrix refresh thread (replaces setcap cap_sys_nice)
+AmbientCapabilities=CAP_SYS_NICE
+# Optional: pin to the isolated core if isolcpus=3 is configured
+# CPUAffinity=3
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=smartdoorF455
+
+[Install]
+WantedBy=multi-user.target

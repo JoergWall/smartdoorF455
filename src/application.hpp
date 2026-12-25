@@ -9,6 +9,7 @@
  */
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <deque>
@@ -126,12 +127,20 @@ private:
     void cleanup();
     void publishDoorOpen();
     void takeSnapshotAndSend();
+    void cleanupSnapshots();
     void enqueueNotification(std::function<void()> task);
     void notificationWorkerLoop();
     std::string getLastAuthenticatedName() const;
     void setLastAuthenticatedName(const std::string& name);
     std::string getHomeDirectory() const;
     std::string getSnapshotDirectory() const;
+
+    // libmosquitto callbacks (run on the mosquitto network thread).
+    static void onMqttConnect(struct mosquitto* mosq, void* userdata, int rc);
+    static void onMqttDisconnect(struct mosquitto* mosq, void* userdata, int rc);
+    static void onMqttMessage(struct mosquitto* mosq, void* userdata, const struct mosquitto_message* message);
+    void handleMqttConnect(struct mosquitto* mosq, int rc);
+    void handleMqttMessage(const struct mosquitto_message* message);
 
     Config config_;
     std::unique_ptr<RealSenseID::FaceAuthenticator> authenticator_;
@@ -152,6 +161,8 @@ private:
     bool firstPresence_{true};
     std::chrono::steady_clock::time_point lastPresenceTime_ = std::chrono::steady_clock::now();
     std::atomic<bool> authenticationInProgress_{false};
+    int consecutiveAuthCallFailures_ = 0; // only touched on the WiringPi interrupt thread
+    static constexpr int AUTH_FAILURE_WARN_THRESHOLD = 3;
 
     bool useTelegram_ = false;
     bool sendSnapshot_ = false;
@@ -160,7 +171,17 @@ private:
     std::string botToken_;
     std::string topicDoor_;
     std::string topicControl_;
+    std::string mqttClientId_;
+    std::string mqttUsername_;
+    std::string mqttPassword_;
     struct mosquitto* mosq_ = nullptr;
+    bool mqttLoopStarted_ = false;
+    std::atomic<bool> mqttConnected_{false};
+    std::atomic<bool> doorOpenPending_{false};
+
+    // Snapshot retention (0 disables the respective limit).
+    int snapshotMaxFiles_ = 200;
+    int snapshotRetentionDays_ = 0;
 
     // Background worker that runs Telegram/snapshot I/O off the GPIO interrupt thread,
     // so a slow or hanging network send never delays presence handling / reauthentication.
@@ -174,6 +195,7 @@ private:
 
     int gpioSensorPin_ = 0;
     int gpioSensorPull_ = 0;
+    int gpioSensorEdge_ = INT_EDGE_FALLING;
     int waitTimeUntilReauth_ = 3;
 
     AuthCallback authCallback_;

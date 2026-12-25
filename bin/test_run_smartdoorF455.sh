@@ -35,7 +35,7 @@ EOF
 cd "$TMPDIR"
 
 # Sanity: status should say not running
-STATUS_OUTPUT=$(bash ./run_smartdoorF455.sh status 2>&1 || true)
+STATUS_OUTPUT=$(bash ./run_smartdoorF455.sh status --logdir "$TMPDIR/log" 2>&1 || true)
 echo "$STATUS_OUTPUT" | grep -q "not running"
 
 echo "OK: status before start"
@@ -70,13 +70,15 @@ fi
 echo "OK: config path passed correctly"
 
 # Status should now report running
-STATUS_OUTPUT=$(bash ./run_smartdoorF455.sh status)
+STATUS_OUTPUT=$(bash ./run_smartdoorF455.sh status --logdir "$TMPDIR/log")
 echo "$STATUS_OUTPUT" | grep -q "running with PID"
 
 echo "OK: status while running"
 
 # Stop the service
-bash ./run_smartdoorF455.sh stop
+# --logdir keeps stop inside the sandbox: without it the pgrep fallback could match (and stop)
+# a running production smartdoorF455 process of the same user.
+bash ./run_smartdoorF455.sh stop --logdir "$TMPDIR/log"
 sleep 1
 
 if kill -0 "$LAUNCHED_PID" >/dev/null 2>&1; then
@@ -87,7 +89,7 @@ fi
 echo "OK: process stopped"
 
 # Final status should report not running
-STATUS_OUTPUT=$(bash ./run_smartdoorF455.sh status || true)
+STATUS_OUTPUT=$(bash ./run_smartdoorF455.sh status --logdir "$TMPDIR/log" || true)
 echo "$STATUS_OUTPUT" | grep -q "not running"
 
 echo "OK: status after stop"

@@ -6,6 +6,15 @@
  * @brief Implementation of the configuration loader and typed accessors.
  */
 #include <sstream>
+#include <iostream>
+
+namespace {
+void warnConfig(const std::string& message)
+{
+    std::cerr << "Config warning: " << message << std::endl;
+}
+
+}
 
 const std::unordered_map<std::string, RealSenseID::DeviceConfig::CameraRotation> Config::s_cameraRotationMap = {
     {"0", RealSenseID::DeviceConfig::CameraRotation::Rotation_0_Deg},
@@ -98,11 +107,19 @@ bool Config::getBool(const std::string& dottedPath, bool defaultValue) const
     if (node->is_string()) {
         auto str = node->value<std::string>().value_or("");
         std::transform(str.begin(), str.end(), str.begin(), ::tolower);
-        return (str == "true" || str == "1" || str == "yes" || str == "on");
+        if (str == "true" || str == "1" || str == "yes" || str == "on") {
+            return true;
+        }
+        if (str == "false" || str == "0" || str == "no" || str == "off") {
+            return false;
+        }
+        warnConfig("'" + dottedPath + "' has invalid boolean value '" + str + "'; using default");
+        return defaultValue;
     }
     if (node->is_integer()) {
         return node->value<long long>().value_or(0) != 0;
     }
+    warnConfig("'" + dottedPath + "' has an unsupported type; using default");
     return defaultValue;
 }
 
@@ -119,9 +136,11 @@ int Config::getInt(const std::string& dottedPath, int defaultValue) const
         try {
             return std::stoi(node->value<std::string>().value_or(""));
         } catch (...) {
+            warnConfig("'" + dottedPath + "' is not a valid integer; using default");
             return defaultValue;
         }
     }
+    warnConfig("'" + dottedPath + "' has an unsupported type; using default");
     return defaultValue;
 }
 
@@ -138,9 +157,11 @@ long Config::getLong(const std::string& dottedPath, long defaultValue) const
         try {
             return std::stol(node->value<std::string>().value_or(""));
         } catch (...) {
+            warnConfig("'" + dottedPath + "' is not a valid integer; using default");
             return defaultValue;
         }
     }
+    warnConfig("'" + dottedPath + "' has an unsupported type; using default");
     return defaultValue;
 }
 
@@ -159,13 +180,26 @@ std::string Config::getString(const std::string& dottedPath, const std::string& 
     if (node->is_boolean()) {
         return node->value<bool>().value_or(false) ? "true" : "false";
     }
+    warnConfig("'" + dottedPath + "' has an unsupported type; using default");
     return defaultValue;
+}
+
+std::optional<std::string> Config::getOptionalString(const std::string& dottedPath) const
+{
+    if (!findNode(dottedPath)) {
+        return std::nullopt;
+    }
+    return getString(dottedPath, "");
 }
 
 std::array<uint8_t, 3> Config::getColor(const std::string& dottedPath, const std::array<uint8_t, 3>& defaultValue) const
 {
     auto node = findNode(dottedPath);
-    if (!node || !node->is_array()) {
+    if (!node) {
+        return defaultValue;
+    }
+    if (!node->is_array()) {
+        warnConfig("'" + dottedPath + "' must be an array of three integers; using default");
         return defaultValue;
     }
     std::array<uint8_t, 3> result = defaultValue;
@@ -217,12 +251,42 @@ RealSenseID::DeviceConfig Config::getDeviceConfig() const
     auto algoFlow = getString("camera.algo_flow", "All");
     auto dumpMode = getString("camera.dump_mode", "None");
 
-    config.camera_rotation = s_cameraRotationMap.count(rotation) ? s_cameraRotationMap.at(rotation) : RealSenseID::DeviceConfig::CameraRotation::Rotation_0_Deg;
-    config.security_level = s_securityLevelMap.count(security) ? s_securityLevelMap.at(security) : RealSenseID::DeviceConfig::SecurityLevel::Medium;
-    config.frontal_face_policy = s_frontalFacePolicyMap.count(frontalPolicy) ? s_frontalFacePolicyMap.at(frontalPolicy) : RealSenseID::DeviceConfig::FrontalFacePolicy::Moderate;
-    config.matcher_confidence_level = s_matcherConfidenceMap.count(matcherConfidence) ? s_matcherConfidenceMap.at(matcherConfidence) : RealSenseID::DeviceConfig::MatcherConfidenceLevel::Medium;
-    config.algo_flow = s_algoFlowMap.count(algoFlow) ? s_algoFlowMap.at(algoFlow) : RealSenseID::DeviceConfig::AlgoFlow::All;
-    config.dump_mode = s_dumpModeMap.count(dumpMode) ? s_dumpModeMap.at(dumpMode) : RealSenseID::DeviceConfig::DumpMode::None;
+    if (s_cameraRotationMap.count(rotation)) {
+        config.camera_rotation = s_cameraRotationMap.at(rotation);
+    } else {
+        warnConfig("'camera.camera_rotation' has unknown value '" + rotation + "'; using default");
+        config.camera_rotation = RealSenseID::DeviceConfig::CameraRotation::Rotation_0_Deg;
+    }
+    if (s_securityLevelMap.count(security)) {
+        config.security_level = s_securityLevelMap.at(security);
+    } else {
+        warnConfig("'camera.security_level' has unknown value '" + security + "'; using default");
+        config.security_level = RealSenseID::DeviceConfig::SecurityLevel::Medium;
+    }
+    if (s_frontalFacePolicyMap.count(frontalPolicy)) {
+        config.frontal_face_policy = s_frontalFacePolicyMap.at(frontalPolicy);
+    } else {
+        warnConfig("'camera.frontal_face_policy' has unknown value '" + frontalPolicy + "'; using default");
+        config.frontal_face_policy = RealSenseID::DeviceConfig::FrontalFacePolicy::Moderate;
+    }
+    if (s_matcherConfidenceMap.count(matcherConfidence)) {
+        config.matcher_confidence_level = s_matcherConfidenceMap.at(matcherConfidence);
+    } else {
+        warnConfig("'camera.matcher_confidence_level' has unknown value '" + matcherConfidence + "'; using default");
+        config.matcher_confidence_level = RealSenseID::DeviceConfig::MatcherConfidenceLevel::Medium;
+    }
+    if (s_algoFlowMap.count(algoFlow)) {
+        config.algo_flow = s_algoFlowMap.at(algoFlow);
+    } else {
+        warnConfig("'camera.algo_flow' has unknown value '" + algoFlow + "'; using default");
+        config.algo_flow = RealSenseID::DeviceConfig::AlgoFlow::All;
+    }
+    if (s_dumpModeMap.count(dumpMode)) {
+        config.dump_mode = s_dumpModeMap.at(dumpMode);
+    } else {
+        warnConfig("'camera.dump_mode' has unknown value '" + dumpMode + "'; using default");
+        config.dump_mode = RealSenseID::DeviceConfig::DumpMode::None;
+    }
     config.max_spoofs = static_cast<unsigned char>(getInt("camera.max_spoofs", 0));
     config.gpio_auth_toggling = static_cast<int>(getInt("camera.gpio_auth_toggling", 0));
     return config;
