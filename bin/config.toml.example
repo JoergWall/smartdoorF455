@@ -69,3 +69,9 @@ send_snapshot = true # send a photo of authentication attempts via given telegra
 [snapshots] # optional: snapshot retention (snapshots are stored in ~/smartdoorF455/snapshots)
 max_snapshots = 200 # keep only the newest N snapshot files (0 = unlimited)
 retention_days = 0 # additionally delete snapshots older than N days (0 = disabled)
+[home_assistant] # optional: Home Assistant MQTT integration (requires mosquitto.use_mosquitto = true)
+enabled = true # publish availability, discovery, events and heartbeat
+discovery_prefix = "homeassistant" # Home Assistant MQTT discovery prefix
+base_topic = "smartdoorF455" # topics: <base_topic>/status, /event, /last_user, /health
+device_name = "SmartDoor F455" # device name shown in Home Assistant
+heartbeat_interval_s = 60 # health heartbeat interval in seconds (0 = disabled, minimum 10)

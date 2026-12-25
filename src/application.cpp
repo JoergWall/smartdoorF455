@@ -6,6 +6,8 @@
  * @brief Runtime implementation for the smartdoorF455 application controller.
  */
 #include <algorithm>
+#include <cstdio>
+#include <sstream>
 #include <cctype>
 #include <csignal>
 #include <cstring>
@@ -74,6 +76,59 @@ std::string toLower(std::string value)
     return value;
 }
 
+constexpr const char* APP_VERSION = "1.1.0-ha";
+
+std::string jsonEscape(const std::string& value)
+{
+    std::string out;
+    out.reserve(value.size() + 8);
+    for (const unsigned char c : value) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out += static_cast<char>(c);
+                }
+        }
+    }
+    return out;
+}
+
+// ISO-8601 local time with UTC offset, e.g. 2026-12-25T22:15:03+01:00
+std::string isoTimestamp()
+{
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+    localtime_r(&now, &local);
+    char base[32] = {};
+    char offset[8] = {};
+    std::strftime(base, sizeof(base), "%Y-%m-%dT%H:%M:%S", &local);
+    std::strftime(offset, sizeof(offset), "%z", &local);
+    std::string result(base);
+    std::string off(offset);
+    if (off.size() == 5) {
+        off.insert(3, ":");
+    }
+    return result + off;
+}
+
+std::string trimSlashes(std::string value)
+{
+    while (!value.empty() && value.front() == '/') value.erase(value.begin());
+    while (!value.empty() && value.back() == '/') value.pop_back();
+    return value;
+}
+
 } // namespace
 
 Application::Application()
@@ -113,6 +168,27 @@ bool Application::initialize(const std::string& configPath)
     useMosquitto_ = config_.getBool("mosquitto.use_mosquitto", false);
     topicDoor_ = config_.getString("mosquitto.topic_door", "");
     topicControl_ = config_.getString("mosquitto.topic_control", "");
+
+    // Home Assistant integration (all keys optional).
+    haEnabled_ = config_.getBool("home_assistant.enabled", true);
+    haDiscoveryPrefix_ = trimSlashes(config_.getString("home_assistant.discovery_prefix", "homeassistant"));
+    haBaseTopic_ = trimSlashes(config_.getString("home_assistant.base_topic", "smartdoorF455"));
+    haDeviceName_ = config_.getString("home_assistant.device_name", "SmartDoor F455");
+    haHeartbeatIntervalS_ = config_.getInt("home_assistant.heartbeat_interval_s", 60);
+    if (haDiscoveryPrefix_.empty()) haDiscoveryPrefix_ = "homeassistant";
+    if (haBaseTopic_.empty()) haBaseTopic_ = "smartdoorF455";
+    if (haHeartbeatIntervalS_ < 0) {
+        std::cerr << "Config warning: 'home_assistant.heartbeat_interval_s' must be >= 0 (0 = disabled); using 60" << std::endl;
+        haHeartbeatIntervalS_ = 60;
+    } else if (haHeartbeatIntervalS_ > 0 && haHeartbeatIntervalS_ < 10) {
+        std::cerr << "Config warning: 'home_assistant.heartbeat_interval_s' below minimum 10; using 10" << std::endl;
+        haHeartbeatIntervalS_ = 10;
+    }
+    haStatusTopic_ = haBaseTopic_ + "/status";
+    haEventTopic_ = haBaseTopic_ + "/event";
+    haLastUserTopic_ = haBaseTopic_ + "/last_user";
+    haHealthTopic_ = haBaseTopic_ + "/health";
+    startTime_ = std::chrono::steady_clock::now();
 
     // Sensor edge: the logs show that authentication is triggered on the falling edge
     // (edge=1) of the pull-up wired reflex sensor; the rising edge is the person leaving.
@@ -182,6 +258,10 @@ bool Application::initialize(const std::string& configPath)
         enqueueNotification([this]() { cleanupSnapshots(); });
     }
 
+    if (haActive() && haHeartbeatIntervalS_ > 0) {
+        heartbeatThread_ = std::thread([this]() { heartbeatLoop(); });
+    }
+
     return true;
 }
 
@@ -213,6 +293,8 @@ void Application::cleanup()
     }
     cleanedUp_ = true;
 
+    stopHeartbeat();
+
     // Stop the notification worker before tearing down bot_/other resources it uses.
     {
         std::lock_guard<std::mutex> lock(notificationMutex_);
@@ -227,6 +309,16 @@ void Application::cleanup()
         matrixDisplay_->stop();
     }
     if (useMosquitto_ && mosq_ != nullptr) {
+        if (haActive() && mqttConnected_.load(std::memory_order_acquire)) {
+            // Clean disconnects suppress the Last Will, so announce "offline" explicitly.
+            int mid = 0;
+            if (mosquitto_publish(mosq_, &mid, haStatusTopic_.c_str(), 7, "offline", 1, true) == MOSQ_ERR_SUCCESS) {
+                for (int i = 0; i < 20 && mosquitto_want_write(mosq_); ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        }
         mosquitto_disconnect(mosq_);
         if (mqttLoopStarted_) {
             mosquitto_loop_stop(mosq_, true);
@@ -339,6 +431,14 @@ void Application::handleMqttConnect(struct mosquitto* mosq, int rc)
         std::cerr << "MQTT: failed to subscribe to topic_control '" << topicControl_ << "'" << std::endl;
     }
 
+    if (haActive()) {
+        publishMqtt(haStatusTopic_, "online", 1, true);
+        publishHaDiscovery();
+        publishHaHealth();
+        std::cout << "Home Assistant: availability 'online', discovery and heartbeat published (base topic '"
+                  << haBaseTopic_ << "')" << std::endl;
+    }
+
     // A door-open event that could not be published while disconnected is retried once.
     if (doorOpenPending_.exchange(false, std::memory_order_acq_rel)) {
         std::cout << "MQTT: publishing pending door open message" << std::endl;
@@ -389,6 +489,14 @@ bool Application::initMosquitto()
     mosquitto_disconnect_callback_set(mosq_, &Application::onMqttDisconnect);
     mosquitto_message_callback_set(mosq_, &Application::onMqttMessage);
     mosquitto_reconnect_delay_set(mosq_, 1, 30, true);
+
+    if (haActive()) {
+        // Last Will: broker publishes retained "offline" if the connection drops unexpectedly.
+        const int willRc = mosquitto_will_set(mosq_, haStatusTopic_.c_str(), 7, "offline", 1, true);
+        if (willRc != MOSQ_ERR_SUCCESS) {
+            std::cerr << "MQTT: failed to set Last Will: " << mosquitto_strerror(willRc) << std::endl;
+        }
+    }
 
     std::string host = config_.getString("mosquitto.host", "localhost");
     int port = config_.getInt("mosquitto.port", 1883);
@@ -477,6 +585,10 @@ void Application::onPresenceDetected(const WPIWfiStatus& wfiStatus)
     const RealSenseID::Status authCallStatus = authenticator_->Authenticate(authCallback_);
     if (authCallStatus != RealSenseID::Status::Ok) {
         ++consecutiveAuthCallFailures_;
+        if (haActive()) {
+            const char* desc = RealSenseID::Description(authCallStatus);
+            publishHaEvent("camera_error", "", desc ? desc : std::to_string(static_cast<int>(authCallStatus)));
+        }
         std::cerr << "Authenticate() failed with status " << authCallStatus
                   << " (" << consecutiveAuthCallFailures_ << " consecutive failure(s))" << std::endl;
         if (consecutiveAuthCallFailures_ >= AUTH_FAILURE_WARN_THRESHOLD) {
@@ -503,6 +615,11 @@ void Application::handleAuthenticationResult(const RealSenseID::AuthenticateStat
         if (useMosquitto_) {
             publishDoorOpen();
         }
+        if (haActive()) {
+            const std::string user = userId ? userId : "";
+            publishHaEvent("authorized", user, "Success");
+            publishMqtt(haLastUserTopic_, user, 1, true);
+        }
         if (useTelegram_) {
             const std::string message = "Door opened for " + std::string(userId ? userId : "unknown");
             enqueueNotification([this, message]() { sendTelegramText(message); });
@@ -511,6 +628,21 @@ void Application::handleAuthenticationResult(const RealSenseID::AuthenticateStat
     }
 
     const std::string description = describeAuthStatus(status);
+    if (haActive()) {
+        std::string event = "ignored";
+        if (isUnauthorizedResult(status)) {
+            const bool spoof = status != RealSenseID::AuthenticateStatus::Forbidden;
+            event = spoof ? "spoof" : "unauthorized";
+        } else if (isDeviceErrorResult(status)) {
+            event = "camera_error";
+        } else if (status == RealSenseID::AuthenticateStatus::NoFaceDetected) {
+            event = "no_face";
+        } else if (status == RealSenseID::AuthenticateStatus::FaceIsNotFrontal) {
+            event = "not_frontal";
+        }
+        publishHaEvent(event, "", description);
+    }
+
     if (isUnauthorizedResult(status)) {
         std::cout << "Authentication rejected: " << description << std::endl;
         if (useTelegram_) {
@@ -538,6 +670,150 @@ void Application::sendTelegramText(const std::string& message)
         std::cerr << "Telegram send error (network): " << e.what() << std::endl;
     } catch (...) {
         std::cerr << "Telegram send error: unknown exception" << std::endl;
+    }
+}
+
+
+bool Application::haActive() const
+{
+    return useMosquitto_ && haEnabled_;
+}
+
+bool Application::publishMqtt(const std::string& topic, const std::string& payload, int qos, bool retain)
+{
+    if (!mosq_) {
+        return false;
+    }
+    const int rc = mosquitto_publish(mosq_, nullptr, topic.c_str(), static_cast<int>(payload.size()),
+                                     payload.data(), qos, retain);
+    if (rc != MOSQ_ERR_SUCCESS) {
+        std::cerr << "MQTT: publish to '" << topic << "' failed: " << mosquitto_strerror(rc) << std::endl;
+        return false;
+    }
+    return true;
+}
+
+void Application::publishHaDiscovery()
+{
+    const std::string device =
+        std::string("{\"identifiers\":[\"smartdoorF455\"],\"name\":\"") + jsonEscape(haDeviceName_) +
+        "\",\"manufacturer\":\"JoergWall / Intel RealSenseID\",\"model\":\"F455 SmartDoor\",\"sw_version\":\"" +
+        APP_VERSION + "\"}";
+
+    struct Entity {
+        const char* component;
+        const char* objectId;
+        const char* name;
+        std::string body; // extra fields, leading comma included
+    };
+
+    const std::string eventTopic = jsonEscape(haEventTopic_);
+    const std::string healthTopic = jsonEscape(haHealthTopic_);
+    const std::vector<Entity> entities = {
+        {"sensor", "last_event", "Last event",
+         ",\"state_topic\":\"" + eventTopic + "\",\"value_template\":\"{{ value_json.event }}\""
+         ",\"json_attributes_topic\":\"" + eventTopic + "\",\"icon\":\"mdi:door-open\""},
+        {"sensor", "last_user", "Last user",
+         ",\"state_topic\":\"" + jsonEscape(haLastUserTopic_) + "\",\"icon\":\"mdi:account-check\""},
+        {"binary_sensor", "camera_ok", "Camera OK",
+         ",\"state_topic\":\"" + healthTopic + "\",\"value_template\":\"{{ 'ON' if value_json.camera_ok else 'OFF' }}\""
+         ",\"device_class\":\"connectivity\",\"entity_category\":\"diagnostic\""},
+        {"sensor", "auth_failures", "Consecutive auth failures",
+         ",\"state_topic\":\"" + healthTopic + "\",\"value_template\":\"{{ value_json.consecutive_auth_failures }}\""
+         ",\"icon\":\"mdi:alert-circle-outline\",\"entity_category\":\"diagnostic\""},
+        {"sensor", "snapshots", "Snapshots",
+         ",\"state_topic\":\"" + healthTopic + "\",\"value_template\":\"{{ value_json.snapshots_count }}\""
+         ",\"icon\":\"mdi:camera-burst\",\"entity_category\":\"diagnostic\""},
+        {"sensor", "uptime", "Uptime",
+         ",\"state_topic\":\"" + healthTopic + "\",\"value_template\":\"{{ value_json.uptime_s }}\""
+         ",\"unit_of_measurement\":\"s\",\"device_class\":\"duration\",\"state_class\":\"total_increasing\""
+         ",\"entity_category\":\"diagnostic\""},
+    };
+
+    for (const auto& entity : entities) {
+        const std::string objectId = std::string("smartdoorF455_") + entity.objectId;
+        const std::string topic = haDiscoveryPrefix_ + "/" + entity.component + "/smartdoorF455/" + entity.objectId + "/config";
+        const std::string payload =
+            std::string("{\"name\":\"") + entity.name + "\",\"unique_id\":\"" + objectId + "\"" +
+            ",\"availability_topic\":\"" + jsonEscape(haStatusTopic_) + "\"" +
+            entity.body +
+            ",\"device\":" + device + "}";
+        publishMqtt(topic, payload, 1, true);
+    }
+}
+
+void Application::publishHaEvent(const std::string& event, const std::string& user, const std::string& status)
+{
+    if (!haActive()) {
+        return;
+    }
+    const std::string payload = std::string("{\"event\":\"") + jsonEscape(event) +
+        "\",\"user\":\"" + jsonEscape(user) +
+        "\",\"status\":\"" + jsonEscape(status) +
+        "\",\"timestamp\":\"" + isoTimestamp() + "\"}";
+    publishMqtt(haEventTopic_, payload, 1, true);
+}
+
+int Application::countSnapshots() const
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path dir = getSnapshotDirectory();
+    if (!fs::is_directory(dir, ec)) {
+        return 0;
+    }
+    int count = 0;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (name.rfind("snapshot_", 0) == 0 && it->path().extension() == ".jpg") {
+            ++count;
+        }
+    }
+    return count;
+}
+
+void Application::publishHaHealth()
+{
+    if (!haActive()) {
+        return;
+    }
+    const auto uptime = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::now() - startTime_).count();
+    const int failures = consecutiveAuthCallFailures_.load(std::memory_order_relaxed);
+    const bool cameraOk = authenticator_ != nullptr && failures < AUTH_FAILURE_WARN_THRESHOLD;
+    const std::string payload = std::string("{\"uptime_s\":") + std::to_string(uptime) +
+        ",\"camera_ok\":" + (cameraOk ? "true" : "false") +
+        ",\"consecutive_auth_failures\":" + std::to_string(failures) +
+        ",\"snapshots_count\":" + std::to_string(countSnapshots()) +
+        ",\"timestamp\":\"" + isoTimestamp() + "\"}";
+    publishMqtt(haHealthTopic_, payload, 1, true);
+}
+
+void Application::heartbeatLoop()
+{
+    std::unique_lock<std::mutex> lock(heartbeatMutex_);
+    while (!heartbeatStop_) {
+        // Interruptible wait: shutdown wakes the thread immediately.
+        if (heartbeatCv_.wait_for(lock, std::chrono::seconds(haHeartbeatIntervalS_), [this]() { return heartbeatStop_; })) {
+            break;
+        }
+        lock.unlock();
+        if (mqttConnected_.load(std::memory_order_acquire)) {
+            publishHaHealth();
+        }
+        lock.lock();
+    }
+}
+
+void Application::stopHeartbeat()
+{
+    {
+        std::lock_guard<std::mutex> lock(heartbeatMutex_);
+        heartbeatStop_ = true;
+    }
+    heartbeatCv_.notify_all();
+    if (heartbeatThread_.joinable()) {
+        heartbeatThread_.join();
     }
 }
 

@@ -142,6 +142,16 @@ private:
     void handleMqttConnect(struct mosquitto* mosq, int rc);
     void handleMqttMessage(const struct mosquitto_message* message);
 
+    // Home Assistant MQTT integration (discovery, availability, events, heartbeat).
+    bool haActive() const;
+    bool publishMqtt(const std::string& topic, const std::string& payload, int qos, bool retain);
+    void publishHaDiscovery();
+    void publishHaEvent(const std::string& event, const std::string& user, const std::string& status);
+    void publishHaHealth();
+    void heartbeatLoop();
+    void stopHeartbeat();
+    int countSnapshots() const;
+
     Config config_;
     std::unique_ptr<RealSenseID::FaceAuthenticator> authenticator_;
     RealSenseID::DeviceInfo deviceInfo_{};
@@ -161,7 +171,7 @@ private:
     bool firstPresence_{true};
     std::chrono::steady_clock::time_point lastPresenceTime_ = std::chrono::steady_clock::now();
     std::atomic<bool> authenticationInProgress_{false};
-    int consecutiveAuthCallFailures_ = 0; // only touched on the WiringPi interrupt thread
+    std::atomic<int> consecutiveAuthCallFailures_{0}; // written on the WiringPi interrupt thread, read by the heartbeat thread
     static constexpr int AUTH_FAILURE_WARN_THRESHOLD = 3;
 
     bool useTelegram_ = false;
@@ -178,6 +188,22 @@ private:
     bool mqttLoopStarted_ = false;
     std::atomic<bool> mqttConnected_{false};
     std::atomic<bool> doorOpenPending_{false};
+
+    // Home Assistant integration (optional [home_assistant] section; active only when MQTT is enabled).
+    bool haEnabled_ = true;
+    std::string haDiscoveryPrefix_ = "homeassistant";
+    std::string haBaseTopic_ = "smartdoorF455";
+    std::string haDeviceName_ = "SmartDoor F455";
+    int haHeartbeatIntervalS_ = 60;
+    std::string haStatusTopic_;
+    std::string haEventTopic_;
+    std::string haLastUserTopic_;
+    std::string haHealthTopic_;
+    std::chrono::steady_clock::time_point startTime_ = std::chrono::steady_clock::now();
+    std::thread heartbeatThread_;
+    std::mutex heartbeatMutex_;
+    std::condition_variable heartbeatCv_;
+    bool heartbeatStop_ = false;
 
     // Snapshot retention (0 disables the respective limit).
     int snapshotMaxFiles_ = 200;
