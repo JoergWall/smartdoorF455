@@ -7,7 +7,10 @@ Wants=network-online.target
 StartLimitIntervalSec=0
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
+# Restart the service if the main loop stops pinging (WATCHDOG=1 every 30 s) or an authentication call hangs.
+WatchdogSec=180
 User=joerg
 Group=joerg
 WorkingDirectory=/home/joerg/smartdoorF455/bin

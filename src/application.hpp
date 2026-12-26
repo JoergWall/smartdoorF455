@@ -121,6 +121,7 @@ public:
 
 private:
     bool initWiringPi();
+    void recoverCamera();
     bool initCamera();
     bool initMosquitto();
     bool initTelegram();
@@ -165,7 +166,7 @@ private:
 
     std::unique_ptr<MatrixDisplay> matrixDisplay_;
     // Declared before bot_ so it outlives the Bot, which keeps a reference to it.
-    std::unique_ptr<TgBot::BoostHttpOnlySslClient> httpClient_;
+    std::unique_ptr<TgBot::CurlHttpClient> httpClient_;
     std::unique_ptr<TgBot::Bot> bot_;
 
     std::atomic<bool> interruptRequested_{false};
@@ -178,6 +179,11 @@ private:
     std::atomic<bool> authenticationInProgress_{false};
     std::atomic<int> consecutiveAuthCallFailures_{0}; // written on the WiringPi interrupt thread, read by the heartbeat thread
     static constexpr int AUTH_FAILURE_WARN_THRESHOLD = 3;
+    int cameraReconnectFailures_ = 0;                  // interrupt thread only
+    std::atomic<long long> authCallStartedMs_{0};      // steady-clock ms when Authenticate() started, 0 = idle
+    std::atomic<bool> fatalExit_{false};               // set to exit with EXIT_FAILURE for a systemd restart
+    bool wiringPiInitialized_ = false;                 // GPIO interrupt registered
+    std::atomic<bool> cameraConnected_{false};         // authenticator connected; safe to read from the heartbeat thread
 
     bool useTelegram_ = false;
     bool sendSnapshot_ = false;
@@ -201,6 +207,7 @@ private:
     int haHeartbeatIntervalS_ = 60;
     std::string haStatusTopic_;
     std::string haEventTopic_;
+    std::string haAuthEventTopic_;
     std::string haLastUserTopic_;
     std::string haHealthTopic_;
     std::chrono::steady_clock::time_point startTime_ = std::chrono::steady_clock::now();

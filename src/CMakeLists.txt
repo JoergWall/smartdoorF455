@@ -202,6 +202,8 @@ target_include_directories(${EXE_NAME} PRIVATE
 
 # ignore BOOST deprecated headers warnings introduced with TgBot and boost 1.76
 add_definitions("-DBOOST_ALLOW_DEPRECATED_HEADERS")
+# tgbot-cpp only declares TgBot::CurlHttpClient when HAVE_CURL is defined; the library was built with libcurl.
+target_compile_definitions(smartdoorF455 PRIVATE HAVE_CURL)
 add_definitions("-DBOOST_BIND_GLOBAL_PLACEHOLDERS")
 # link tomlplusplus via its imported target provided by FetchContent and then other libraries;
 # link to the imported rgbmatrix_external target.

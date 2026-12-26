@@ -228,17 +228,35 @@ std::array<uint8_t, 3> Config::getColor(const std::string& dottedPath, const std
     }
     std::array<uint8_t, 3> result = defaultValue;
     const auto array = node->as_array();
+    if (array->size() != 3) {
+        warnConfig("'" + dottedPath + "' must contain exactly 3 values (has " + std::to_string(array->size()) + "); missing values use the default");
+    }
     for (size_t index = 0; index < 3 && index < array->size(); ++index) {
         const auto& child = array->at(index);
+        long long value = defaultValue[index];
+        bool valid = true;
         if (child.is_integer()) {
-            result[index] = static_cast<uint8_t>(child.value<long long>().value_or(defaultValue[index]));
+            value = child.value<long long>().value_or(defaultValue[index]);
         } else if (child.is_string()) {
             try {
-                result[index] = static_cast<uint8_t>(std::stoi(child.value<std::string>().value_or("0")));
+                value = std::stoi(child.value<std::string>().value_or("0"));
             } catch (...) {
-                result[index] = defaultValue[index];
+                valid = false;
             }
+        } else {
+            valid = false;
         }
+        if (!valid) {
+            warnConfig("'" + dottedPath + "' component " + std::to_string(index) + " is not an integer; using default");
+            continue;
+        }
+        if (value < 0 || value > 255) {
+            const long long clamped = std::max<long long>(0, std::min<long long>(255, value));
+            warnConfig("'" + dottedPath + "' component " + std::to_string(index) + " value " + std::to_string(value) +
+                       " out of range 0..255; clamped to " + std::to_string(clamped));
+            value = clamped;
+        }
+        result[index] = static_cast<uint8_t>(value);
     }
     return result;
 }

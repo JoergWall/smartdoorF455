@@ -1,4 +1,11 @@
 #include "application.hpp"
+
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #include <chrono>
 
 /**
@@ -20,6 +27,40 @@
 #include <opencv2/opencv.hpp>
 
 Application* Application::instance_ = nullptr;
+
+namespace {
+// Minimal sd_notify client (no libsystemd dependency): sends a datagram to NOTIFY_SOCKET.
+// Does nothing when the process was not started by systemd with Type=notify.
+void sdNotify(const char* state)
+{
+    const char* path = std::getenv("NOTIFY_SOCKET");
+    if (path == nullptr || (path[0] != '/' && path[0] != '@')) {
+        return;
+    }
+    const int fd = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return;
+    }
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    const std::size_t length = std::strlen(path);
+    if (length >= sizeof(addr.sun_path)) {
+        ::close(fd);
+        return;
+    }
+    std::memcpy(addr.sun_path, path, length);
+    if (addr.sun_path[0] == '@') {
+        addr.sun_path[0] = '\0'; // abstract namespace socket
+    }
+    const socklen_t addrLength = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + length);
+    ::sendto(fd, state, std::strlen(state), MSG_NOSIGNAL, reinterpret_cast<sockaddr*>(&addr), addrLength);
+    ::close(fd);
+}
+
+constexpr long long kAuthStuckMs = 120000;      // an Authenticate() call running this long is considered hung
+constexpr int kWatchdogPingIntervalS = 30;      // WATCHDOG=1 period (systemd WatchdogSec=180)
+constexpr int kMaxCameraReconnectFailures = 2;  // failed reconnects before the service exits for a systemd restart
+} // namespace
 
 namespace {
 
@@ -186,6 +227,7 @@ bool Application::initialize(const std::string& configPath)
     }
     haStatusTopic_ = haBaseTopic_ + "/status";
     haEventTopic_ = haBaseTopic_ + "/event";
+    haAuthEventTopic_ = haBaseTopic_ + "/auth_event";
     haLastUserTopic_ = haBaseTopic_ + "/last_user";
     haHealthTopic_ = haBaseTopic_ + "/health";
     startTime_ = std::chrono::steady_clock::now();
@@ -231,9 +273,8 @@ bool Application::initialize(const std::string& configPath)
         snapshotRetentionDays_ = 0;
     }
 
-    if (!initWiringPi()) {
-        return false;
-    }
+    // B4: the GPIO interrupt is registered at the very end of initialize(), once every
+    // subsystem a presence event may use (camera, MQTT, Telegram, display, workers) is ready.
     if (!initCamera()) {
         return false;
     }
@@ -262,6 +303,10 @@ bool Application::initialize(const std::string& configPath)
         heartbeatThread_ = std::thread([this]() { heartbeatLoop(); });
     }
 
+    if (!initWiringPi()) {
+        return false;
+    }
+
     return true;
 }
 
@@ -274,11 +319,37 @@ int Application::run()
     signal(SIGTERM, signalHandler);
     signal(SIGINT, signalHandler);
 
+    sdNotify("READY=1");
+    auto lastWatchdogPing = std::chrono::steady_clock::now() - std::chrono::seconds(kWatchdogPingIntervalS);
+
     while (!interruptRequested_.load(std::memory_order_acquire)) {
         std::this_thread::sleep_for(std::chrono::seconds(1));
+
+        const auto now = std::chrono::steady_clock::now();
+        if (now - lastWatchdogPing >= std::chrono::seconds(kWatchdogPingIntervalS)) {
+            lastWatchdogPing = now;
+            // Withhold the ping while an authentication call is hung, so the systemd watchdog
+            // (WatchdogSec) restarts the service.
+            const long long startedMs = authCallStartedMs_.load(std::memory_order_acquire);
+            const long long nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+            if (startedMs != 0 && nowMs - startedMs > kAuthStuckMs) {
+                std::cerr << "Watchdog: Authenticate() has been running for " << (nowMs - startedMs) / 1000
+                          << " s; withholding watchdog ping so systemd restarts the service" << std::endl;
+                continue;
+            }
+            sdNotify("WATCHDOG=1");
+        }
+    }
+
+    if (fatalExit_.load(std::memory_order_acquire)) {
+        std::cerr << "Fatal error, shutting down for a systemd restart." << std::endl;
+        sdNotify("STOPPING=1");
+        cleanup();
+        return EXIT_FAILURE;
     }
 
     std::cout << "Interrupt received, shutting down." << std::endl;
+    sdNotify("STOPPING=1");
     cleanup();
     return 0;
 }
@@ -292,6 +363,12 @@ void Application::cleanup()
         return;
     }
     cleanedUp_ = true;
+
+    // B4: stop GPIO interrupts first so no presence event can fire during teardown.
+    if (wiringPiInitialized_) {
+        wiringPiISRStop(gpioSensorPin_);
+        wiringPiInitialized_ = false;
+    }
 
     stopHeartbeat();
 
@@ -334,7 +411,8 @@ void Application::cleanup()
     }
 }
 
-static constexpr int DEBOUNCE_PERIOD_MS = 1000;
+// wiringPiISR2() takes the debounce period in MICROseconds: 50000 us = 50 ms.
+static constexpr unsigned int DEBOUNCE_PERIOD_US = 50000;
 
 bool Application::initWiringPi()
 {
@@ -350,7 +428,8 @@ bool Application::initWiringPi()
 
     pinMode(gpioSensorPin_, INPUT);
     pullUpDnControl(gpioSensorPin_, gpioSensorPull_);
-    wiringPiISR2(gpioSensorPin_, gpioSensorEdge_, &presenceDetectedCallback, DEBOUNCE_PERIOD_MS, nullptr);
+    wiringPiISR2(gpioSensorPin_, gpioSensorEdge_, &presenceDetectedCallback, DEBOUNCE_PERIOD_US, nullptr);
+    wiringPiInitialized_ = true;
     return true;
 }
 
@@ -385,6 +464,7 @@ bool Application::initCamera()
         std::cerr << "Failed to set device config: " << status << std::endl;
         return false;
     }
+    cameraConnected_.store(true, std::memory_order_release);
     return true;
 }
 
@@ -531,7 +611,8 @@ bool Application::initTelegram()
 
     // Own an HTTP client with a bounded timeout so a stalled connection cannot hang the
     // notification worker indefinitely. It must outlive bot_, which keeps a reference to it.
-    httpClient_ = std::make_unique<TgBot::BoostHttpOnlySslClient>();
+    // libcurl client: CURLOPT_TIMEOUT = _timeout and CURLOPT_CONNECTTIMEOUT = 20 s are set per request.
+    httpClient_ = std::make_unique<TgBot::CurlHttpClient>();
     httpClient_->_timeout = TELEGRAM_TIMEOUT_SEC;
 
     bot_ = std::make_unique<TgBot::Bot>(botToken_, *httpClient_);
@@ -581,9 +662,12 @@ void Application::onPresenceDetected(const WPIWfiStatus& wfiStatus)
         return;
     }
 
+    authCallStartedMs_.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count(), std::memory_order_release);
     const RealSenseID::Status authCallStatus = authenticator_->Authenticate(authCallback_);
+    authCallStartedMs_.store(0, std::memory_order_release);
     if (authCallStatus != RealSenseID::Status::Ok) {
-        ++consecutiveAuthCallFailures_;
+        const int failures = ++consecutiveAuthCallFailures_;
         if (matrixDisplay_) {
             matrixDisplay_->showAuthFailed();
         }
@@ -593,14 +677,17 @@ void Application::onPresenceDetected(const WPIWfiStatus& wfiStatus)
         }
         std::cerr << "Authenticate() failed with status " << authCallStatus
                   << " (" << consecutiveAuthCallFailures_ << " consecutive failure(s))" << std::endl;
-        if (consecutiveAuthCallFailures_ >= AUTH_FAILURE_WARN_THRESHOLD) {
-            std::cerr << "WARNING: RealSenseID camera communication failed " << consecutiveAuthCallFailures_
-                      << " times in a row; check USB connection / camera. Restarting the service may be required."
-                      << std::endl;
+        if (failures >= AUTH_FAILURE_WARN_THRESHOLD) {
+            std::cerr << "WARNING: RealSenseID camera communication failed " << failures
+                      << " times in a row; attempting to reconnect the camera" << std::endl;
+            recoverCamera();
         }
-    } else if (consecutiveAuthCallFailures_ > 0) {
-        std::cout << "Authenticate() succeeded again after " << consecutiveAuthCallFailures_ << " failure(s)" << std::endl;
+    } else {
+        if (consecutiveAuthCallFailures_ > 0) {
+            std::cout << "Authenticate() succeeded again after " << consecutiveAuthCallFailures_ << " failure(s)" << std::endl;
+        }
         consecutiveAuthCallFailures_ = 0;
+        cameraReconnectFailures_ = 0;
     }
 
     if (sendSnapshot_ && useTelegram_) {
@@ -608,6 +695,37 @@ void Application::onPresenceDetected(const WPIWfiStatus& wfiStatus)
         enqueueNotification([this]() { takeSnapshotAndSend(); });
     }
     authenticationInProgress_.store(false, std::memory_order_release);
+}
+
+void Application::recoverCamera()
+{
+    cameraConnected_.store(false, std::memory_order_release);
+    if (authenticator_) {
+        authenticator_->Disconnect();
+        authenticator_.reset();
+    }
+
+    if (initCamera()) {
+        cameraReconnectFailures_ = 0;
+        consecutiveAuthCallFailures_ = 0;
+        std::cout << "RealSenseID camera reconnected successfully" << std::endl;
+        if (haActive()) {
+            publishHaHealth();
+        }
+        return;
+    }
+
+    ++cameraReconnectFailures_;
+    std::cerr << "RealSenseID camera reconnect failed (" << cameraReconnectFailures_ << "/"
+              << kMaxCameraReconnectFailures << ")" << std::endl;
+    if (haActive()) {
+        publishHaHealth();
+    }
+    if (cameraReconnectFailures_ >= kMaxCameraReconnectFailures) {
+        std::cerr << "FATAL: RealSenseID camera could not be recovered; exiting so systemd restarts the service" << std::endl;
+        fatalExit_.store(true, std::memory_order_release);
+        interruptRequested_.store(true, std::memory_order_release);
+    }
 }
 
 void Application::handleAuthenticationResult(const RealSenseID::AuthenticateStatus status, const char* userId)
@@ -730,6 +848,10 @@ void Application::publishHaDiscovery()
         {"sensor", "last_event", "Last event",
          ",\"state_topic\":\"" + eventTopic + "\",\"value_template\":\"{{ value_json.event }}\""
          ",\"json_attributes_topic\":\"" + eventTopic + "\",\"icon\":\"mdi:door-open\""},
+        {"event", "auth_event", "Authentication event",
+         ",\"state_topic\":\"" + jsonEscape(haAuthEventTopic_) + "\""
+         ",\"event_types\":[\"authorized\",\"forbidden\",\"spoof\",\"no_face\",\"not_frontal\",\"error\"]"
+         ",\"icon\":\"mdi:door\""},
         {"sensor", "last_user", "Last user",
          ",\"state_topic\":\"" + jsonEscape(haLastUserTopic_) + "\",\"icon\":\"mdi:account-check\""},
         {"binary_sensor", "camera_ok", "Camera OK",
@@ -769,6 +891,20 @@ void Application::publishHaEvent(const std::string& event, const std::string& us
         "\",\"status\":\"" + jsonEscape(status) +
         "\",\"timestamp\":\"" + isoTimestamp() + "\"}";
     publishMqtt(haEventTopic_, payload, 1, true);
+
+    // Dedicated HA event entity: not retained, so HA automations fire on consecutive identical
+    // events and are not re-triggered by a retained message when Home Assistant restarts.
+    std::string eventType = event;
+    if (eventType == "unauthorized") {
+        eventType = "forbidden";
+    } else if (eventType == "camera_error" || eventType == "ignored") {
+        eventType = "error";
+    }
+    const std::string eventPayload = std::string("{\"event_type\":\"") + jsonEscape(eventType) +
+        "\",\"user\":\"" + jsonEscape(user) +
+        "\",\"status\":\"" + jsonEscape(status) +
+        "\",\"timestamp\":\"" + isoTimestamp() + "\"}";
+    publishMqtt(haAuthEventTopic_, eventPayload, 1, false);
 }
 
 int Application::countSnapshots() const
@@ -797,7 +933,8 @@ void Application::publishHaHealth()
     const auto uptime = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::steady_clock::now() - startTime_).count();
     const int failures = consecutiveAuthCallFailures_.load(std::memory_order_relaxed);
-    const bool cameraOk = authenticator_ != nullptr && failures < AUTH_FAILURE_WARN_THRESHOLD;
+    // Uses an atomic flag instead of authenticator_ because the interrupt thread may reconnect (reset) it.
+    const bool cameraOk = cameraConnected_.load(std::memory_order_acquire) && failures < AUTH_FAILURE_WARN_THRESHOLD;
     const std::string payload = std::string("{\"uptime_s\":") + std::to_string(uptime) +
         ",\"camera_ok\":" + (cameraOk ? "true" : "false") +
         ",\"consecutive_auth_failures\":" + std::to_string(failures) +
@@ -872,8 +1009,18 @@ void Application::takeSnapshotAndSend()
     const std::string snapshotFile = snapshotDir + "/snapshot_" + std::to_string(nowMs) + ".jpg";
     cv::Mat frame;
     // The first frames of a freshly opened V4L2 camera are often empty or badly exposed.
-    for (int attempt = 0; attempt < 5 && frame.empty(); ++attempt) {
-        camera >> frame;
+    // Discard warmup frames (~40 ms apart, at most ~400 ms) so auto-exposure/gain can settle,
+    // keeping the last non-empty frame.
+    constexpr int kWarmupFrames = 10;
+    constexpr auto kWarmupPause = std::chrono::milliseconds(40);
+    for (int i = 0; i < kWarmupFrames; ++i) {
+        cv::Mat candidate;
+        if (camera.read(candidate) && !candidate.empty()) {
+            frame = candidate;
+        }
+        if (i + 1 < kWarmupFrames) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(kWarmupPause));
+        }
     }
     if (frame.empty()) {
         std::cerr << "Snapshot frame empty; no snapshot saved" << std::endl;

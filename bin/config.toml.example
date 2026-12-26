@@ -19,7 +19,7 @@ port = 1884
 keepalive = 600
 client_id = "smartdoorF455" # unique client_id
 topic_door = "siedle/exec" # topic to manage door intercommunication
-topic_control = "smartdoorF455" # topic to manage interactions like e.g. user enrollment
+topic_control = "smartdoorF455" # subscribed; incoming messages are currently only logged (reserved for future control commands)
 # username = "" # optional: broker username (alias section [mqtt] is also accepted)
 # password = "" # optional: broker password; keep this file private (chmod 600) if set
 
@@ -48,12 +48,12 @@ limit_refresh_hz = 150 # integer value: cap the panel refresh rate in Hz (0 = un
 pixel_mapper_config = "Rotate:270" # string values: "Rotate:0", "Rotate:90", "Rotate:180", "Rotate:270"
 animated_gif = true # optional: play animated GIF feedback on the LED matrix (default false if omitted)
 animgif_file_auth_success = "gif/fips_jumping.gif" # played on successful authentication, with the user's name overlaid
-animgif_file_auth_failed = "gif/fips_closing_door.gif" # played on failed authentication (Forbidden / Spoof)
+animgif_file_auth_failed = "gif/fips_closing_door.gif" # played on failed authentication (any non-successful authentication attempt)
                      # Relative paths are resolved against the working directory, its parent (repo root when
                      # started from bin/), and the executable directory and its parent.
 animated_gif_frequency = 10 # integer minutes between periodic idle animations (default 10; 0 = no animated GIFs without an auth event)
-animated_gif_daytime_file = "gif/fips_tour_day.gif" # periodic idle animation shown during daytime (after sunrise), for about 10 s
-animated_gif_nighttime_file = "gif/fips_tour_night.gif" # periodic idle animation shown at night (after sunset), for about 10 s
+animated_gif_daytime_file = "gif/fips_tour_day.gif" # periodic idle animation shown during daytime (after sunrise), full animation (~15 s)
+animated_gif_nighttime_file = "gif/fips_tour_night.gif" # periodic idle animation shown at night (after sunset), full animation (~15 s)
 # latitude = 50.1109  # optional: location for the offline sunrise/sunset calculation (default Frankfurt, Germany)
 # longitude = 8.6821  # optional: east positive, west negative
 clock_color = [255, 255, 0] # array of int with values from 0..255

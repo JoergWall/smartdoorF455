@@ -468,7 +468,14 @@ bool MatrixDisplay::start()
     matrixOptions_.led_rgb_sequence = "RBG";
     matrixOptions_.rows = 32;
     matrixOptions_.cols = 64;
-    matrixOptions_.brightness = config_.getInt("matrix_options.brightness", 80);
+    int brightness = config_.getInt("matrix_options.brightness", 80);
+    if (brightness < 1 || brightness > 100) {
+        const int clamped = std::max(1, std::min(100, brightness));
+        std::cerr << "Config warning: 'matrix_options.brightness' value " << brightness
+                  << " out of range 1..100; clamped to " << clamped << std::endl;
+        brightness = clamped;
+    }
+    matrixOptions_.brightness = brightness;
     // 0 keeps the library's unthrottled busy-loop refresh; a cap (e.g. 150 Hz)
     // lets the refresh thread sleep between frames and cuts its CPU load.
     // Without disable_busy_waiting the library pads each frame with a busy-wait,
