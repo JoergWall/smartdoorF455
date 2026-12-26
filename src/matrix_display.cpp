@@ -15,7 +15,7 @@
 
 namespace {
 constexpr int kAnimationTickMs = 20; // render tick while animations are enabled (GIF delays are >= 30 ms)
-constexpr int kIdleAnimationMs = 10000; // periodic idle GIF is shown for about 10 seconds
+constexpr int kIdleAnimationMs = 15000; // periodic idle GIF is shown for about 15 seconds (full tour GIF)
 }
 
 namespace {
@@ -322,7 +322,7 @@ void MatrixDisplay::renderAnimation(std::chrono::steady_clock::time_point now)
 
     const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
     if (elapsedMs >= playMs) {
-        // Playback finished (one full cycle for auth animations, ~10 s for idle animations):
+        // Playback finished (one full cycle for auth animations, ~15 s for idle animations):
         // hand back to the clock on the next tick.
         std::lock_guard<std::mutex> lock(animationMutex_);
         if (animationGeneration_ == generation) {
