@@ -439,11 +439,8 @@ void Application::handleMqttConnect(struct mosquitto* mosq, int rc)
                   << haBaseTopic_ << "')" << std::endl;
     }
 
-    // A door-open event that could not be published while disconnected is retried once.
-    if (doorOpenPending_.exchange(false, std::memory_order_acq_rel)) {
-        std::cout << "MQTT: publishing pending door open message" << std::endl;
-        publishDoorOpen();
-    }
+    // Door-open pulses are never queued while disconnected: a delayed "open" after a reconnect
+    // could unlock the door when nobody is standing there any more.
 }
 
 void Application::handleMqttMessage(const struct mosquitto_message* message)
@@ -541,8 +538,10 @@ bool Application::initTelegram()
     try {
         bot_->getApi().sendMessage(chatId_, "smartdoorF455 started ...");
     } catch (const TgBot::TgException& e) {
-        std::cerr << "Error sending start message via Telegram: " << e.what() << std::endl;
-        return false;
+        // e.g. rate limit or 5xx from api.telegram.org. Telegram is optional; keep bot_ so later
+        // notifications can still be sent, and let the door function start.
+        std::cerr << "Error sending start message via Telegram: " << e.what()
+                  << "; continuing without start message" << std::endl;
     } catch (const std::exception& e) {
         // e.g. boost::system::system_error when api.telegram.org cannot be resolved.
         // Telegram is optional; the door function must still start.
@@ -618,16 +617,24 @@ void Application::handleAuthenticationResult(const RealSenseID::AuthenticateStat
         if (matrixDisplay_) {
             matrixDisplay_->showAuthSuccess(userId ? userId : "");
         }
+        bool opened = true;
         if (useMosquitto_) {
-            publishDoorOpen();
+            opened = publishDoorOpen();
+        }
+        const std::string user = userId ? userId : "";
+        if (!opened) {
+            std::cerr << "Door open FAILED for authenticated user '" << (user.empty() ? "unknown" : user)
+                      << "': MQTT door-open pulse was not published" << std::endl;
         }
         if (haActive()) {
-            const std::string user = userId ? userId : "";
             publishHaEvent("authorized", user, "Success");
             publishMqtt(haLastUserTopic_, user, 1, true);
         }
         if (useTelegram_) {
-            const std::string message = "Door opened for " + std::string(userId ? userId : "unknown");
+            const std::string who = user.empty() ? "unknown" : user;
+            const std::string message = opened
+                ? "Door opened for " + who
+                : "WARNING: Authenticated " + who + ", but door open FAILED (MQTT disconnected)";
             enqueueNotification([this, message]() { sendTelegramText(message); });
         }
         return;
@@ -827,24 +834,24 @@ void Application::stopHeartbeat()
     }
 }
 
-void Application::publishDoorOpen()
+bool Application::publishDoorOpen()
 {
-    if (!mosq_) {
-        return;
+    if (!mosq_ || !mqttConnected_.load(std::memory_order_acquire)) {
+        std::cerr << "Cannot publish door open message: MQTT not connected; dropping door-open pulse to avoid delayed unlock" << std::endl;
+        return false;
     }
     // Publish on the persistent connection maintained by the mosquitto network thread.
-    // QoS 1 so the broker acknowledges delivery; no per-event reconnect.
-    const int rc = mosquitto_publish(mosq_, nullptr, topicDoor_.c_str(), 5, "open", 1, false);
+    // QoS 0: the pulse is delivered at most once and is never stored by the client library for
+    // retransmission after a reconnect. Payload keeps the historical length of 5 bytes
+    // ("open" plus the terminating NUL), which the Siedle bridge has always received.
+    static const char kOpenPayload[] = "open";
+    const int rc = mosquitto_publish(mosq_, nullptr, topicDoor_.c_str(), static_cast<int>(sizeof(kOpenPayload)), kOpenPayload, 0, false);
     if (rc != MOSQ_ERR_SUCCESS) {
-        doorOpenPending_.store(true, std::memory_order_release);
         std::cerr << "Cannot publish door open message (" << mosquitto_strerror(rc)
-                  << "); will retry after reconnect" << std::endl;
-        if (rc == MOSQ_ERR_NO_CONN) {
-            mosquitto_reconnect_async(mosq_);
-        }
-        return;
+                  << "); dropping door-open pulse to avoid delayed unlock" << std::endl;
+        return false;
     }
-    doorOpenPending_.store(false, std::memory_order_release);
+    return true;
 }
 
 void Application::takeSnapshotAndSend()

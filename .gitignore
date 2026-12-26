@@ -15,6 +15,7 @@ cmake-build-*/
 .vscode/
 .idea/
 external/
-bin/config.toml
+# Local configuration and every backup/variant of it (may contain secrets).
+bin/config.toml*
 !bin/config.toml.example
 build-release/

@@ -125,7 +125,12 @@ private:
     bool initMosquitto();
     bool initTelegram();
     void cleanup();
-    void publishDoorOpen();
+    /**
+     * @brief Publish the door-open pulse.
+     * @return true only when the broker accepted the publish; false when MQTT is unavailable.
+     *         A failed pulse is dropped, never queued for a later reconnect.
+     */
+    bool publishDoorOpen();
     void takeSnapshotAndSend();
     void cleanupSnapshots();
     void enqueueNotification(std::function<void()> task);
@@ -187,7 +192,6 @@ private:
     struct mosquitto* mosq_ = nullptr;
     bool mqttLoopStarted_ = false;
     std::atomic<bool> mqttConnected_{false};
-    std::atomic<bool> doorOpenPending_{false};
 
     // Home Assistant integration (optional [home_assistant] section; active only when MQTT is enabled).
     bool haEnabled_ = true;
