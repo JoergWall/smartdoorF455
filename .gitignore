@@ -19,3 +19,7 @@ external/
 bin/config.toml*
 !bin/config.toml.example
 build-release/
+
+# Generated Doxygen output
+docs/html/
+docs/latex/

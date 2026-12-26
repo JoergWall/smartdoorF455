@@ -111,6 +111,8 @@ public:
      * @param status Authentication result code.
      * @param userId User identifier returned by the camera.
      */
+    void recordAttemptResult(const RealSenseID::AuthenticateStatus status, const char* userId);
+
     void handleAuthenticationResult(const RealSenseID::AuthenticateStatus status, const char* userId);
 
     /**
@@ -234,6 +236,10 @@ private:
     int gpioSensorPull_ = 0;
     int gpioSensorEdge_ = INT_EDGE_FALLING;
     int waitTimeUntilReauth_ = 3;
+    int currentLockoutSec_ = 3;
+    bool lastAttemptHasResult_ = false;
+    RealSenseID::AuthenticateStatus lastAttemptStatus_ = RealSenseID::AuthenticateStatus::NoFaceDetected;
+    std::string lastAttemptUserId_;
 
     AuthCallback authCallback_;
 

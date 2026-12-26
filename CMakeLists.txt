@@ -8,6 +8,7 @@ if(SMARTDOOR_RUNTIME_OUTPUT_DIRECTORY)
 else()
     set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/bin)
 endif()
+enable_testing()
 add_subdirectory(src)
 
 find_package(Doxygen)

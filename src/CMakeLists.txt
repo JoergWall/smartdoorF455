@@ -75,8 +75,9 @@ find_library(BOOST_CHRONO_LIB NAMES boost_chrono boost_chrono-mt PATHS /usr/lib 
 
 target_include_directories(${EXE_NAME} PRIVATE ${BOOST_INCLUDE_DIR} ${GM_INCLUDE_DIR} /usr/include/GraphicsMagick)
 
-# Try to find system wiringPi library (may be provided by system)
-find_library(WIRINGPI_LIB NAMES wiringPi PATHS /usr/lib /usr/lib/aarch64-linux-gnu /usr/local/lib /usr/local/lib/aarch64-linux-gnu)
+# Prefer system WiringPi (library + header) so headers and .so always match.
+find_library(WIRINGPI_LIB NAMES wiringPi PATHS /lib /usr/lib /usr/lib/aarch64-linux-gnu /usr/local/lib /usr/local/lib/aarch64-linux-gnu)
+find_path(WIRINGPI_INCLUDE_DIR NAMES wiringPi.h PATHS /usr/include /usr/local/include)
 
 
 # --- FetchContent Dependencies ---
@@ -90,7 +91,7 @@ set(FETCHCONTENT_BASE_DIR ${CMAKE_SOURCE_DIR}/external)
 FetchContent_Declare(
   PeriodicExecutor
   GIT_REPOSITORY https://github.com/joergwall/PeriodicExecutor.git
-  GIT_TAG main
+  GIT_TAG 8341ed089f8db60c9142887271117f190acd5880
 )
 
 # include RealSenseID via FetchContent
@@ -115,16 +116,26 @@ FetchContent_Declare(
     GIT_TAG 30172438cee64926dc41fdd9c11fb3ba5b2ba9de # v3.4.0
 )
 
-# include WiringPi via FetchContent
-# git ls-remote --tags https://github.com/WiringPi/WiringPi.git
-FetchContent_Declare(
-  WiringPi
-  GIT_REPOSITORY https://github.com/WiringPi/WiringPi.git
-  GIT_TAG master
-)
+# Only fall back to FetchContent WiringPi (pinned to v3.16) when system WiringPi is absent.
+if(WIRINGPI_LIB AND WIRINGPI_INCLUDE_DIR)
+  message(STATUS "Using system WiringPi: ${WIRINGPI_LIB} (headers ${WIRINGPI_INCLUDE_DIR})")
+  set(USE_SYSTEM_WIRINGPI TRUE)
+else()
+  message(STATUS "System WiringPi not found; fetching WiringPi v3.16 via FetchContent")
+  set(USE_SYSTEM_WIRINGPI FALSE)
+  FetchContent_Declare(
+    WiringPi
+    GIT_REPOSITORY https://github.com/WiringPi/WiringPi.git
+    GIT_TAG b2af17eea92238fa99dae5bf174b3cdf81b78656 # v3.16
+  )
+endif()
 
 # Populate dependencies that provide a CMakeLists.txt
-FetchContent_MakeAvailable(PeriodicExecutor RealSenseID tgbotcpp tomlplusplus WiringPi)
+FetchContent_MakeAvailable(PeriodicExecutor RealSenseID tgbotcpp tomlplusplus)
+if(NOT USE_SYSTEM_WIRINGPI)
+  FetchContent_MakeAvailable(WiringPi)
+  set(WIRINGPI_INCLUDE_DIR "${WiringPi_SOURCE_DIR}/wiringPi")
+endif()
 
 # --- rpi-rgb-led-matrix via ExternalProject_Add ---
 # Use ExternalProject_Add because it has no CMakeLists.txt and must be built via Makefile.
@@ -189,13 +200,14 @@ set(RGBMATRIX_FINAL rgbmatrix_external) # Define the link target name
 # Add necessary include directories. We explicitly add rpi-rgb-led-matrix/include
 # using its source directory path, as this is the only way to propagate its include path
 # since we can't use INTERFACE_INCLUDE_DIRECTORIES on the IMPORTED target.
-target_include_directories(${EXE_NAME} PRIVATE
+target_include_directories(${EXE_NAME} SYSTEM PRIVATE
     "/usr/include/opencv4/" # OpenCV system header path
     "${PeriodicExecutor_SOURCE_DIR}/include"
     "${tomlplusplus_SOURCE_DIR}/include"
     "${tomlplusplus_SOURCE_DIR}/single_include"
     "${tgbotcpp_SOURCE_DIR}/include"
     "${RealSenseID_SOURCE_DIR}/include"
+    "${WIRINGPI_INCLUDE_DIR}"
     # Include the rpi-rgb-led-matrix headers using the source directory path
     "${RPI_RGB_LED_MATRIX_SOURCE_DIR}/include"
 )
@@ -223,4 +235,25 @@ target_link_libraries(${EXE_NAME} PRIVATE
     ${GMCORE_LIBRARY}
 )
 
+target_compile_options(${EXE_NAME} PRIVATE -Wall -Wextra)
+
 install(TARGETS ${EXE_NAME} DESTINATION /usr/local/bin)
+
+# --- Lightweight CTest unit tests ---
+add_executable(smartdoorF455_unit_tests
+    ${CMAKE_SOURCE_DIR}/tests/unit_tests.cpp
+    solar.cpp
+    config.cpp
+)
+target_include_directories(smartdoorF455_unit_tests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${tomlplusplus_SOURCE_DIR}/include"
+    "${tomlplusplus_SOURCE_DIR}/single_include"
+    "${RealSenseID_SOURCE_DIR}/include"
+)
+target_link_libraries(smartdoorF455_unit_tests PRIVATE
+    tomlplusplus::tomlplusplus
+    rsid
+)
+target_compile_options(smartdoorF455_unit_tests PRIVATE -Wall -Wextra)
+add_test(NAME smartdoorF455_unit_tests COMMAND smartdoorF455_unit_tests)

@@ -1,0 +1,201 @@
+#include "config.hpp"
+#include "solar.hpp"
+
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <ctime>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+
+void check(bool condition, const std::string& name, const std::string& detail = "")
+{
+    if (!condition) {
+        ++g_failures;
+        std::cerr << "[FAIL] " << name;
+        if (!detail.empty()) {
+            std::cerr << " (" << detail << ")";
+        }
+        std::cerr << std::endl;
+    } else {
+        std::cout << "[PASS] " << name << std::endl;
+    }
+}
+
+std::time_t makeUtcTime(int year, int month, int day, int hour, int minute, int second)
+{
+    std::tm tmUtc{};
+    tmUtc.tm_year = year - 1900;
+    tmUtc.tm_mon = month - 1;
+    tmUtc.tm_mday = day;
+    tmUtc.tm_hour = hour;
+    tmUtc.tm_min = minute;
+    tmUtc.tm_sec = second;
+    return timegm(&tmUtc);
+}
+
+class CerrCapture
+{
+public:
+    CerrCapture() : oldBuf_(std::cerr.rdbuf(stream_.rdbuf())) {}
+    ~CerrCapture() { std::cerr.rdbuf(oldBuf_); }
+    std::string str() const { return stream_.str(); }
+private:
+    std::ostringstream stream_;
+    std::streambuf* oldBuf_;
+};
+
+void testSolar()
+{
+    // Frankfurt am Main, Germany
+    constexpr double kLat = 50.1109;
+    constexpr double kLon = 8.6821;
+
+    // Summer solstice noon UTC (~14:00 CEST) -> clearly daytime, high sun (~62 deg)
+    const std::time_t summerNoon = makeUtcTime(2026, 6, 21, 12, 0, 0);
+    const double summerElev = solarElevationDeg(kLat, kLon, summerNoon);
+    check(isDaytimeAt(kLat, kLon, summerNoon), "solar: Frankfurt summer noon is daytime");
+    check(summerElev > 55.0 && summerElev < 66.0, "solar: Frankfurt summer noon elevation in [55, 66] deg",
+          "got " + std::to_string(summerElev));
+
+    // Winter solstice midnight UTC (~01:00 CET) -> clearly nighttime, deep below horizon
+    const std::time_t winterMidnight = makeUtcTime(2026, 12, 21, 0, 0, 0);
+    const double winterElev = solarElevationDeg(kLat, kLon, winterMidnight);
+    check(!isDaytimeAt(kLat, kLon, winterMidnight), "solar: Frankfurt winter midnight is nighttime");
+    check(winterElev < -55.0 && winterElev > -66.0, "solar: Frankfurt winter midnight elevation in [-66, -55] deg",
+          "got " + std::to_string(winterElev));
+
+    // Vernal equinox (2026-03-20): solar noon ~11:30 UTC -> elevation approx (90 - lat) = 39.89 deg
+    const std::time_t equinoxNoon = makeUtcTime(2026, 3, 20, 11, 30, 0);
+    const double eqNoonElev = solarElevationDeg(kLat, kLon, equinoxNoon);
+    check(isDaytimeAt(kLat, kLon, equinoxNoon), "solar: Frankfurt equinox noon is daytime");
+    check(std::fabs(eqNoonElev - (90.0 - kLat)) < 2.5, "solar: Frankfurt equinox noon elevation near 90-lat",
+          "got " + std::to_string(eqNoonElev));
+
+    // Vernal equinox midnight -> nighttime
+    const std::time_t equinoxMidnight = makeUtcTime(2026, 3, 20, 0, 0, 0);
+    check(!isDaytimeAt(kLat, kLon, equinoxMidnight), "solar: Frankfurt equinox midnight is nighttime");
+
+    // Equinox sunrise sanity: 04:00 UTC is before sunrise, 07:00 UTC is after sunrise
+    check(!isDaytimeAt(kLat, kLon, makeUtcTime(2026, 3, 20, 4, 0, 0)), "solar: Frankfurt equinox 04:00 UTC is night");
+    check(isDaytimeAt(kLat, kLon, makeUtcTime(2026, 3, 20, 7, 0, 0)), "solar: Frankfurt equinox 07:00 UTC is day");
+}
+
+void testConfig()
+{
+    const std::string tmpPath = "/tmp/smartdoorF455_unit_test_config.toml";
+    {
+        std::ofstream out(tmpPath);
+        out << R"TOML(
+[raspi]
+wait_time_until_reauthentication = 5
+flag_true = true
+flag_str = "yes"
+bad_int = "not-a-number"
+brightness = 42.5
+
+[colors]
+valid = [10, 128, 250]
+clamped = [-15, 64, 300]
+short_arr = [7, 8]
+bad_type = "red"
+
+[camera]
+security_level = "invalid_level"
+max_spoofs = 2
+)TOML";
+    }
+
+    Config cfg;
+    std::string loadErr;
+    check(cfg.loadFile(tmpPath, loadErr), "config: load valid TOML file", loadErr);
+    std::remove(tmpPath.c_str());
+
+    // Missing keys -> defaults
+    check(cfg.getInt("missing.int_key", 99) == 99, "config: missing int returns default");
+    check(cfg.getBool("missing.bool_key", true) == true, "config: missing bool returns default");
+    check(cfg.getString("missing.str_key", "fallback") == "fallback", "config: missing string returns default");
+    check(std::fabs(cfg.getDouble("missing.dbl_key", 3.14) - 3.14) < 1e-9, "config: missing double returns default");
+    const std::array<uint8_t, 3> defColor{1, 2, 3};
+    check(cfg.getColor("missing.color", defColor) == defColor, "config: missing color returns default");
+
+    // Valid values
+    check(cfg.getInt("raspi.wait_time_until_reauthentication", 3) == 5, "config: valid int parsed");
+    check(cfg.getBool("raspi.flag_true", false) == true, "config: valid bool parsed");
+    check(cfg.getBool("raspi.flag_str", false) == true, "config: string yes parsed as true");
+    check(std::fabs(cfg.getDouble("raspi.brightness", 0.0) - 42.5) < 1e-9, "config: valid double parsed");
+
+    // Valid RGB color without warnings
+    {
+        CerrCapture cap;
+        const auto c = cfg.getColor("colors.valid", defColor);
+        const std::array<uint8_t, 3> expected{10, 128, 250};
+        check(c == expected, "config: valid RGB color parsed");
+        check(cap.str().empty(), "config: valid RGB color emits no warning");
+    }
+
+    // Out-of-range RGB color clamping + warning
+    {
+        CerrCapture cap;
+        const auto c = cfg.getColor("colors.clamped", defColor);
+        const std::array<uint8_t, 3> expected{0, 64, 255};
+        check(c == expected, "config: out-of-range RGB color clamped to [0, 255]");
+        check(cap.str().find("out of range") != std::string::npos, "config: clamped RGB color emits warning");
+    }
+
+    // Short RGB array + warning
+    {
+        CerrCapture cap;
+        const auto c = cfg.getColor("colors.short_arr", defColor);
+        const std::array<uint8_t, 3> expected{7, 8, 3};
+        check(c == expected, "config: short RGB array fills missing components from default");
+        check(cap.str().find("exactly 3 values") != std::string::npos, "config: short RGB array emits warning");
+    }
+
+    // Invalid RGB type + warning
+    {
+        CerrCapture cap;
+        const auto c = cfg.getColor("colors.bad_type", defColor);
+        check(c == defColor, "config: non-array RGB returns default");
+        check(!cap.str().empty(), "config: non-array RGB emits warning");
+    }
+
+    // Invalid integer + warning
+    {
+        CerrCapture cap;
+        check(cfg.getInt("raspi.bad_int", 77) == 77, "config: invalid int returns default");
+        check(!cap.str().empty(), "config: invalid int emits warning");
+    }
+
+    // Unknown enum in getDeviceConfig() emits warning and falls back to default
+    {
+        CerrCapture cap;
+        const auto devCfg = cfg.getDeviceConfig();
+        check(devCfg.security_level == RealSenseID::DeviceConfig::SecurityLevel::Medium,
+              "config: unknown security_level falls back to Medium");
+        check(devCfg.max_spoofs == 2, "config: valid max_spoofs parsed");
+        check(cap.str().find("unknown value") != std::string::npos,
+              "config: unknown enum emits warning");
+    }
+}
+
+} // namespace
+
+int main()
+{
+    testSolar();
+    testConfig();
+    if (g_failures > 0) {
+        std::cerr << g_failures << " test(s) FAILED" << std::endl;
+        return 1;
+    }
+    std::cout << "All unit tests passed." << std::endl;
+    return 0;
+}

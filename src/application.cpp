@@ -60,6 +60,15 @@ void sdNotify(const char* state)
 constexpr long long kAuthStuckMs = 120000;      // an Authenticate() call running this long is considered hung
 constexpr int kWatchdogPingIntervalS = 30;      // WATCHDOG=1 period (systemd WatchdogSec=180)
 constexpr int kMaxCameraReconnectFailures = 2;  // failed reconnects before the service exits for a systemd restart
+constexpr int kMaxAuthAttempts = 3;             // initial attempt + up to 2 immediate retries on NoFaceDetected / FaceIsNotFrontal
+constexpr int kAuthRetryDelayMs = 250;          // pause between immediate retry attempts
+constexpr int kShortLockoutCapSec = 2;          // shorter lockout when only NoFaceDetected / FaceIsNotFrontal occurred
+
+bool isRetryableNoFaceStatus(RealSenseID::AuthenticateStatus status)
+{
+    return status == RealSenseID::AuthenticateStatus::NoFaceDetected ||
+           status == RealSenseID::AuthenticateStatus::FaceIsNotFrontal;
+}
 } // namespace
 
 namespace {
@@ -206,6 +215,7 @@ bool Application::initialize(const std::string& configPath)
     gpioSensorPin_ = config_.getInt("raspi.gpio_sensor_pin", 0);
     gpioSensorPull_ = config_.getInt("raspi.gpio_sensor_pull", 0);
     waitTimeUntilReauth_ = config_.getInt("raspi.wait_time_until_reauthentication", 3);
+    currentLockoutSec_ = waitTimeUntilReauth_;
     useMosquitto_ = config_.getBool("mosquitto.use_mosquitto", false);
     topicDoor_ = config_.getString("mosquitto.topic_door", "");
     topicControl_ = config_.getString("mosquitto.topic_control", "");
@@ -648,7 +658,7 @@ void Application::onPresenceDetected(const WPIWfiStatus& wfiStatus)
     }
     if (!firstPresence_) {
         // Compare full-resolution durations; truncating to whole seconds shortened the lockout.
-        if (now - lastPresenceTime_ < std::chrono::seconds(waitTimeUntilReauth_)) {
+        if (now - lastPresenceTime_ < std::chrono::seconds(currentLockoutSec_)) {
             authenticationInProgress_.store(false, std::memory_order_release);
             return;
         }
@@ -662,10 +672,53 @@ void Application::onPresenceDetected(const WPIWfiStatus& wfiStatus)
         return;
     }
 
-    authCallStartedMs_.store(std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count(), std::memory_order_release);
-    const RealSenseID::Status authCallStatus = authenticator_->Authenticate(authCallback_);
-    authCallStartedMs_.store(0, std::memory_order_release);
+    RealSenseID::Status authCallStatus = RealSenseID::Status::Ok;
+    for (int attempt = 0; attempt < kMaxAuthAttempts; ++attempt) {
+        if (interruptRequested_.load(std::memory_order_acquire)) {
+            authenticationInProgress_.store(false, std::memory_order_release);
+            return;
+        }
+
+        lastAttemptHasResult_ = false;
+        lastAttemptUserId_.clear();
+
+        authCallStartedMs_.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count(), std::memory_order_release);
+        authCallStatus = authenticator_->Authenticate(authCallback_);
+        authCallStartedMs_.store(0, std::memory_order_release);
+
+        if (authCallStatus != RealSenseID::Status::Ok) {
+            break;
+        }
+
+        if (consecutiveAuthCallFailures_ > 0) {
+            std::cout << "Authenticate() succeeded again after " << consecutiveAuthCallFailures_ << " failure(s)" << std::endl;
+        }
+        consecutiveAuthCallFailures_ = 0;
+        cameraReconnectFailures_ = 0;
+
+        if (lastAttemptHasResult_ && isRetryableNoFaceStatus(lastAttemptStatus_) && attempt + 1 < kMaxAuthAttempts) {
+            std::cout << "Authentication attempt " << (attempt + 1) << "/" << kMaxAuthAttempts
+                      << " returned " << describeAuthStatus(lastAttemptStatus_)
+                      << "; retrying in " << kAuthRetryDelayMs << " ms" << std::endl;
+            constexpr int kSleepStepMs = 50;
+            for (int slept = 0; slept < kAuthRetryDelayMs; slept += kSleepStepMs) {
+                if (interruptRequested_.load(std::memory_order_acquire)) {
+                    authenticationInProgress_.store(false, std::memory_order_release);
+                    return;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(std::min(kSleepStepMs, kAuthRetryDelayMs - slept)));
+            }
+            continue;
+        }
+        break;
+    }
+
+    if (interruptRequested_.load(std::memory_order_acquire)) {
+        authenticationInProgress_.store(false, std::memory_order_release);
+        return;
+    }
+
     if (authCallStatus != RealSenseID::Status::Ok) {
         const int failures = ++consecutiveAuthCallFailures_;
         if (matrixDisplay_) {
@@ -682,13 +735,17 @@ void Application::onPresenceDetected(const WPIWfiStatus& wfiStatus)
                       << " times in a row; attempting to reconnect the camera" << std::endl;
             recoverCamera();
         }
+        currentLockoutSec_ = waitTimeUntilReauth_;
+    } else if (lastAttemptHasResult_) {
+        handleAuthenticationResult(lastAttemptStatus_, lastAttemptUserId_.c_str());
+        currentLockoutSec_ = isRetryableNoFaceStatus(lastAttemptStatus_)
+            ? std::min(waitTimeUntilReauth_, kShortLockoutCapSec)
+            : waitTimeUntilReauth_;
     } else {
-        if (consecutiveAuthCallFailures_ > 0) {
-            std::cout << "Authenticate() succeeded again after " << consecutiveAuthCallFailures_ << " failure(s)" << std::endl;
-        }
-        consecutiveAuthCallFailures_ = 0;
-        cameraReconnectFailures_ = 0;
+        currentLockoutSec_ = waitTimeUntilReauth_;
     }
+
+    lastPresenceTime_ = std::chrono::steady_clock::now();
 
     if (sendSnapshot_ && useTelegram_) {
         // Offload the snapshot + Telegram upload so it never delays reauthentication.
@@ -726,6 +783,13 @@ void Application::recoverCamera()
         fatalExit_.store(true, std::memory_order_release);
         interruptRequested_.store(true, std::memory_order_release);
     }
+}
+
+void Application::recordAttemptResult(const RealSenseID::AuthenticateStatus status, const char* userId)
+{
+    lastAttemptHasResult_ = true;
+    lastAttemptStatus_ = status;
+    lastAttemptUserId_ = userId ? userId : "";
 }
 
 void Application::handleAuthenticationResult(const RealSenseID::AuthenticateStatus status, const char* userId)
@@ -1211,6 +1275,7 @@ void Application::signalHandler(int signum)
 
 void presenceDetectedCallback(struct WPIWfiStatus wfiStatus, void* userdata)
 {
+    (void)userdata;
     if (Application::instance_) {
         Application::instance_->onPresenceDetected(wfiStatus);
     }
@@ -1223,7 +1288,7 @@ AuthCallback::AuthCallback(Application& application)
 
 void AuthCallback::OnResult(const RealSenseID::AuthenticateStatus status, const char* user_id)
 {
-    application_.handleAuthenticationResult(status, user_id);
+    application_.recordAttemptResult(status, user_id);
 }
 
 void AuthCallback::OnHint(const RealSenseID::AuthenticateStatus hint)
