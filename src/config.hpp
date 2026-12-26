@@ -60,6 +60,11 @@ public:
     long getLong(const std::string& dottedPath, long defaultValue) const;
 
     /**
+     * @brief Read a floating-point option from the configuration (integers are accepted too).
+     */
+    double getDouble(const std::string& dottedPath, double defaultValue) const;
+
+    /**
      * @brief Read a string option from the configuration.
      */
     std::string getString(const std::string& dottedPath, const std::string& defaultValue) const;

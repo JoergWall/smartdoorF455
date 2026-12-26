@@ -18,6 +18,7 @@
 
 #include "config.hpp"
 #include "gif_animation.hpp"
+#include "solar.hpp"
 #include "PeriodicExecutor.hpp"
 #include "graphics.h"
 #include "led-matrix.h"
@@ -71,6 +72,8 @@ private:
     void renderAnimation(std::chrono::steady_clock::time_point now);
     void renderClock();
     void startAnimation(const GifAnimation* animation, const std::string& overlayName);
+    void maybeStartIdleAnimation(std::chrono::steady_clock::time_point now);
+    void logDayNightStatus() const;
     void loadAnimations();
     void drawNameOverlay(const std::string& name);
     std::string formatTime(const std::tm& timeinfo, const char* format) const;
@@ -110,6 +113,17 @@ private:
     const GifAnimation* activeAnimation_ = nullptr; // guarded by animationMutex_
     std::string animationOverlayName_;              // guarded by animationMutex_
     std::chrono::steady_clock::time_point animationStart_{};
+    int animationPlayMs_ = 0;                       // guarded by animationMutex_: playback length of the active animation
+    bool activeIsIdle_ = false;                     // guarded by animationMutex_: active animation is a periodic idle GIF
+
+    // Periodic daytime/nighttime idle GIF (matrix_options.animated_gif_frequency).
+    int idleFrequencyMin_ = 10;
+    double latitudeDeg_ = 50.1109;
+    double longitudeDeg_ = 8.6821;
+    GifAnimation daytimeAnimation_;
+    GifAnimation nighttimeAnimation_;
+    bool idleEnabled_ = false;                      // set in start() before the render thread runs
+    std::chrono::steady_clock::time_point nextIdleAt_{}; // render thread only
     uint64_t animationGeneration_ = 0;              // incremented on every (re)start
     uint64_t renderedGeneration_ = 0;               // generation of the last drawn animation frame
     int lastAnimationFrame_ = -1;

@@ -15,6 +15,7 @@
 
 namespace {
 constexpr int kAnimationTickMs = 20; // render tick while animations are enabled (GIF delays are >= 30 ms)
+constexpr int kIdleAnimationMs = 10000; // periodic idle GIF is shown for about 10 seconds
 }
 
 namespace {
@@ -73,6 +74,19 @@ MatrixDisplay::MatrixDisplay(const Config& config, NameProvider nameProvider)
 {
     intervalMs_ = config_.getInt("matrix_options.update_interval_ms", 100);
     animatedGifEnabled_ = config_.getBool("matrix_options.animated_gif", false);
+    idleFrequencyMin_ = config_.getInt("matrix_options.animated_gif_frequency", 10);
+    if (idleFrequencyMin_ < 0) {
+        std::cerr << "Config warning: 'matrix_options.animated_gif_frequency' is negative (" << idleFrequencyMin_
+                  << "); using 0 (no periodic idle animations)" << std::endl;
+        idleFrequencyMin_ = 0;
+    }
+    latitudeDeg_ = config_.getDouble("matrix_options.latitude", 50.1109);
+    longitudeDeg_ = config_.getDouble("matrix_options.longitude", 8.6821);
+    if (latitudeDeg_ < -90.0 || latitudeDeg_ > 90.0 || longitudeDeg_ < -180.0 || longitudeDeg_ > 180.0) {
+        std::cerr << "Config warning: 'matrix_options.latitude'/'longitude' out of range; using default location" << std::endl;
+        latitudeDeg_ = 50.1109;
+        longitudeDeg_ = 8.6821;
+    }
 }
 
 MatrixDisplay::~MatrixDisplay()
@@ -131,6 +145,81 @@ void MatrixDisplay::loadAnimations()
     } else {
         std::cerr << "Warning: animated GIF (auth failed) not loaded: " << error << "; using normal display" << std::endl;
     }
+
+    if (idleFrequencyMin_ <= 0) {
+        std::cout << "Animated GIF: periodic idle animations disabled (animated_gif_frequency = 0)" << std::endl;
+        return;
+    }
+
+    const std::string dayPath = config_.getString("matrix_options.animated_gif_daytime_file", "gif/fips_tour_day.gif");
+    const std::string nightPath = config_.getString("matrix_options.animated_gif_nighttime_file", "gif/fips_tour_night.gif");
+
+    if (loadGifAnimation(dayPath, canvasWidth, canvasHeight, daytimeAnimation_, error)) {
+        std::cout << "Animated GIF: loaded daytime idle animation '" << daytimeAnimation_.path << "': "
+                  << daytimeAnimation_.sourceFrames << " frames, " << daytimeAnimation_.sourceWidth << "x"
+                  << daytimeAnimation_.sourceHeight << ", duration " << daytimeAnimation_.totalDurationMs << " ms" << std::endl;
+    } else {
+        std::cerr << "Warning: animated GIF (daytime idle) not loaded: " << error << "; periodic daytime animation skipped" << std::endl;
+    }
+
+    if (loadGifAnimation(nightPath, canvasWidth, canvasHeight, nighttimeAnimation_, error)) {
+        std::cout << "Animated GIF: loaded nighttime idle animation '" << nighttimeAnimation_.path << "': "
+                  << nighttimeAnimation_.sourceFrames << " frames, " << nighttimeAnimation_.sourceWidth << "x"
+                  << nighttimeAnimation_.sourceHeight << ", duration " << nighttimeAnimation_.totalDurationMs << " ms" << std::endl;
+    } else {
+        std::cerr << "Warning: animated GIF (nighttime idle) not loaded: " << error << "; periodic nighttime animation skipped" << std::endl;
+    }
+}
+
+void MatrixDisplay::logDayNightStatus() const
+{
+    const std::time_t nowUtc = std::time(nullptr);
+    const double elevation = solarElevationDeg(latitudeDeg_, longitudeDeg_, nowUtc);
+    std::cout << "Animated GIF: periodic idle animations every " << idleFrequencyMin_ << " min for "
+              << kIdleAnimationMs / 1000 << " s; location " << latitudeDeg_ << " N, " << longitudeDeg_
+              << " E; solar elevation " << std::fixed << std::setprecision(2) << elevation << " deg -> currently "
+              << (elevation > kSunriseElevationDeg ? "daytime" : "nighttime")
+              << " (threshold " << kSunriseElevationDeg << " deg)" << std::defaultfloat << std::endl;
+}
+
+void MatrixDisplay::maybeStartIdleAnimation(std::chrono::steady_clock::time_point now)
+{
+    if (!idleEnabled_ || now < nextIdleAt_) {
+        return;
+    }
+
+    // Schedule the following slot on the fixed cadence (skipping any slots missed while busy).
+    const auto interval = std::chrono::minutes(idleFrequencyMin_);
+    do {
+        nextIdleAt_ += interval;
+    } while (nextIdleAt_ <= now);
+
+    const bool daytime = isDaytimeNow(latitudeDeg_, longitudeDeg_);
+    const GifAnimation* idle = daytime ? &daytimeAnimation_ : &nighttimeAnimation_;
+    if (idle->empty()) {
+        std::cerr << "Warning: periodic idle animation (" << (daytime ? "daytime" : "nighttime")
+                  << ") not available; keeping the clock display" << std::endl;
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(animationMutex_);
+        if (activeAnimation_ != nullptr && !activeIsIdle_) {
+            // An authentication animation is playing: never interrupt it. This idle slot is skipped,
+            // so the clock returns normally after the authentication animation and the next idle
+            // animation follows the regular cadence.
+            std::cout << "Animated GIF: periodic idle slot skipped (authentication animation active)" << std::endl;
+            return;
+        }
+        activeAnimation_ = idle;
+        activeIsIdle_ = true;
+        animationOverlayName_.clear();
+        animationPlayMs_ = kIdleAnimationMs;
+        animationStart_ = now;
+        ++animationGeneration_;
+    }
+    std::cout << "Animated GIF: playing periodic " << (daytime ? "daytime" : "nighttime") << " idle animation '"
+              << idle->path << "'" << std::endl;
 }
 
 void MatrixDisplay::startAnimation(const GifAnimation* animation, const std::string& overlayName)
@@ -140,7 +229,10 @@ void MatrixDisplay::startAnimation(const GifAnimation* animation, const std::str
     }
     {
         std::lock_guard<std::mutex> lock(animationMutex_);
+        // Authentication animations always take priority and immediately replace a running idle animation.
         activeAnimation_ = animation;
+        activeIsIdle_ = false;
+        animationPlayMs_ = animation->totalDurationMs;
         animationOverlayName_ = overlayName;
         animationStart_ = std::chrono::steady_clock::now();
         ++animationGeneration_;
@@ -213,20 +305,25 @@ void MatrixDisplay::renderAnimation(std::chrono::steady_clock::time_point now)
     std::string overlay;
     std::chrono::steady_clock::time_point start;
     uint64_t generation = 0;
+    int playMs = 0;
+    bool idle = false;
     {
         std::lock_guard<std::mutex> lock(animationMutex_);
         animation = activeAnimation_;
         overlay = animationOverlayName_;
         start = animationStart_;
         generation = animationGeneration_;
+        playMs = animationPlayMs_;
+        idle = activeIsIdle_;
     }
     if (animation == nullptr || animation->empty()) {
         return;
     }
 
     const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
-    if (elapsedMs >= animation->totalDurationMs) {
-        // One full cycle finished: hand back to the clock on the next tick.
+    if (elapsedMs >= playMs) {
+        // Playback finished (one full cycle for auth animations, ~10 s for idle animations):
+        // hand back to the clock on the next tick.
         std::lock_guard<std::mutex> lock(animationMutex_);
         if (animationGeneration_ == generation) {
             activeAnimation_ = nullptr;
@@ -234,12 +331,18 @@ void MatrixDisplay::renderAnimation(std::chrono::steady_clock::time_point now)
         return;
     }
 
+    // Idle animations loop seamlessly until their playback time is over.
+    long long positionMs = elapsedMs;
+    if (idle && animation->totalDurationMs > 0) {
+        positionMs = elapsedMs % animation->totalDurationMs;
+    }
+
     int frameIndex = 0;
     long long acc = 0;
     for (std::size_t i = 0; i < animation->frames.size(); ++i) {
         acc += animation->frames[i].delayMs;
         frameIndex = static_cast<int>(i);
-        if (elapsedMs < acc) {
+        if (positionMs < acc) {
             break;
         }
     }
@@ -274,6 +377,7 @@ void MatrixDisplay::render()
     }
 
     if (animatedGifEnabled_) {
+        maybeStartIdleAnimation(std::chrono::steady_clock::now());
         bool active = false;
         {
             std::lock_guard<std::mutex> lock(animationMutex_);
@@ -395,7 +499,13 @@ bool MatrixDisplay::start()
     }
 
     loadAnimations();
-    if (animatedGifEnabled_ && (!successAnimation_.empty() || !failedAnimation_.empty()) && intervalMs_ > kAnimationTickMs) {
+    idleEnabled_ = animatedGifEnabled_ && idleFrequencyMin_ > 0 && (!daytimeAnimation_.empty() || !nighttimeAnimation_.empty());
+    if (animatedGifEnabled_ && idleFrequencyMin_ > 0) {
+        logDayNightStatus();
+        // First periodic idle animation one full interval after startup.
+        nextIdleAt_ = std::chrono::steady_clock::now() + std::chrono::minutes(idleFrequencyMin_);
+    }
+    if (animatedGifEnabled_ && (!successAnimation_.empty() || !failedAnimation_.empty() || idleEnabled_) && intervalMs_ > kAnimationTickMs) {
         // Finer tick so per-frame GIF delays (typically 50 ms) are honoured; unchanged frames are skipped.
         intervalMs_ = kAnimationTickMs;
     }

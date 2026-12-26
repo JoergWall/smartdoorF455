@@ -165,6 +165,30 @@ long Config::getLong(const std::string& dottedPath, long defaultValue) const
     return defaultValue;
 }
 
+double Config::getDouble(const std::string& dottedPath, double defaultValue) const
+{
+    auto node = findNode(dottedPath);
+    if (!node) {
+        return defaultValue;
+    }
+    if (node->is_floating_point()) {
+        return node->value<double>().value_or(defaultValue);
+    }
+    if (node->is_integer()) {
+        return static_cast<double>(node->value<long long>().value_or(static_cast<long long>(defaultValue)));
+    }
+    if (node->is_string()) {
+        try {
+            return std::stod(node->value<std::string>().value_or(""));
+        } catch (...) {
+            warnConfig("'" + dottedPath + "' is not a valid number; using default");
+            return defaultValue;
+        }
+    }
+    warnConfig("'" + dottedPath + "' has an unsupported type; using default");
+    return defaultValue;
+}
+
 std::string Config::getString(const std::string& dottedPath, const std::string& defaultValue) const
 {
     auto node = findNode(dottedPath);

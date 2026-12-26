@@ -37,6 +37,7 @@ add_executable(${EXE_NAME}
     config.cpp
     matrix_display.cpp
     gif_animation.cpp
+    solar.cpp
 )
 
 
