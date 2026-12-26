@@ -585,6 +585,9 @@ void Application::onPresenceDetected(const WPIWfiStatus& wfiStatus)
     const RealSenseID::Status authCallStatus = authenticator_->Authenticate(authCallback_);
     if (authCallStatus != RealSenseID::Status::Ok) {
         ++consecutiveAuthCallFailures_;
+        if (matrixDisplay_) {
+            matrixDisplay_->showAuthFailed();
+        }
         if (haActive()) {
             const char* desc = RealSenseID::Description(authCallStatus);
             publishHaEvent("camera_error", "", desc ? desc : std::to_string(static_cast<int>(authCallStatus)));
@@ -630,6 +633,10 @@ void Application::handleAuthenticationResult(const RealSenseID::AuthenticateStat
         return;
     }
 
+    if (matrixDisplay_) {
+        matrixDisplay_->showAuthFailed();
+    }
+
     const std::string description = describeAuthStatus(status);
     if (haActive()) {
         std::string event = "ignored";
@@ -648,11 +655,6 @@ void Application::handleAuthenticationResult(const RealSenseID::AuthenticateStat
 
     if (isUnauthorizedResult(status)) {
         std::cout << "Authentication rejected: " << description << std::endl;
-        // Real failed authentication (Forbidden / Spoof / TooManySpoofs): show the "closing door" animation.
-        // NoFaceDetected, FaceIsNotFrontal and positioning results do not trigger it.
-        if (matrixDisplay_) {
-            matrixDisplay_->showAuthFailed();
-        }
         if (useTelegram_) {
             const std::string message = "RealSenseID::AuthenticateStatus: unauthorized person tried to access (" + description + ")";
             enqueueNotification([this, message]() { sendTelegramText(message); });
