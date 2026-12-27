@@ -6,20 +6,23 @@
  *
  * The MatrixDisplay class initializes the LED panel, renders the clock and user
  * information and provides a safe no-op fallback when the hardware is unavailable.
+ * All drawing (clock and animated GIFs) happens on one dedicated display thread;
+ * the public trigger methods only update request state and return immediately.
  */
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 
 #include "config.hpp"
 #include "gif_animation.hpp"
 #include "solar.hpp"
-#include "PeriodicExecutor.hpp"
 #include "graphics.h"
 #include "led-matrix.h"
 #include <ctime>
@@ -45,13 +48,13 @@ public:
     ~MatrixDisplay();
 
     /**
-     * @brief Start the display loop and initialize the matrix.
+     * @brief Start the display thread and initialize the matrix.
      * @return true when the display is ready or when startup has safely degraded to headless mode.
      */
     bool start();
 
     /**
-     * @brief Stop the display loop and release the matrix.
+     * @brief Stop the display thread and release the matrix.
      */
     void stop();
 
@@ -67,11 +70,24 @@ public:
      */
     void showAuthFailed();
 
+    /**
+     * @brief Tell the display whether an authentication attempt is running.
+     *
+     * Non-blocking. When @p active is true, a running periodic idle animation is cancelled
+     * immediately and no new idle animation starts until setAuthenticationActive(false).
+     * Authentication result animations are not affected here; the result replaces them.
+     */
+    void setAuthenticationActive(bool active);
+
 private:
+    enum class RequestKind { None, Success, Failed };
+
+    void displayLoop();
     void render();
     void renderAnimation(std::chrono::steady_clock::time_point now);
     void renderClock();
-    void startAnimation(const GifAnimation* animation, const std::string& overlayName);
+    void requestAnimation(RequestKind kind, const std::string& overlayName);
+    void applyPendingRequests();
     void maybeStartIdleAnimation(std::chrono::steady_clock::time_point now);
     void logDayNightStatus() const;
     void loadAnimations();
@@ -82,7 +98,6 @@ private:
     const Config& config_;
     NameProvider nameProvider_;
     std::atomic<bool> running_{false};
-    PeriodicExecutor executor_;
 
     rgb_matrix::Color clockColor_{};
     rgb_matrix::Color dateColor_{};
@@ -109,12 +124,23 @@ private:
     bool animatedGifEnabled_ = false;
     GifAnimation successAnimation_;
     GifAnimation failedAnimation_;
+
+    // Dedicated display/animation thread. It is the only thread that touches the canvas.
+    std::thread displayThread_;
     std::mutex animationMutex_;
-    const GifAnimation* activeAnimation_ = nullptr; // guarded by animationMutex_
-    std::string animationOverlayName_;              // guarded by animationMutex_
+    std::condition_variable animationCv_;
+    bool displayStop_ = false;                      // guarded by animationMutex_
+    RequestKind pendingRequest_ = RequestKind::None; // guarded by animationMutex_
+    std::string pendingOverlayName_;                // guarded by animationMutex_
+    bool authActiveRequest_ = false;                // guarded by animationMutex_
+    bool cancelIdleRequested_ = false;              // guarded by animationMutex_
+    bool authenticationActive_ = false;             // display thread only
+
+    const GifAnimation* activeAnimation_ = nullptr; // display thread only
+    std::string animationOverlayName_;              // display thread only
     std::chrono::steady_clock::time_point animationStart_{};
-    int animationPlayMs_ = 0;                       // guarded by animationMutex_: playback length of the active animation
-    bool activeIsIdle_ = false;                     // guarded by animationMutex_: active animation is a periodic idle GIF
+    int animationPlayMs_ = 0;                       // display thread only: playback length of the active animation
+    bool activeIsIdle_ = false;                     // display thread only: active animation is a periodic idle GIF
 
     // Periodic daytime/nighttime idle GIF (matrix_options.animated_gif_frequency).
     int idleFrequencyMin_ = 10;
@@ -122,10 +148,10 @@ private:
     double longitudeDeg_ = 8.6821;
     GifAnimation daytimeAnimation_;
     GifAnimation nighttimeAnimation_;
-    bool idleEnabled_ = false;                      // set in start() before the render thread runs
-    std::chrono::steady_clock::time_point nextIdleAt_{}; // render thread only
-    uint64_t animationGeneration_ = 0;              // incremented on every (re)start
+    bool idleEnabled_ = false;                      // set in start() before the display thread runs
+    std::chrono::steady_clock::time_point nextIdleAt_{}; // display thread only
+    uint64_t animationGeneration_ = 0;              // display thread only: incremented on every (re)start
     uint64_t renderedGeneration_ = 0;               // generation of the last drawn animation frame
     int lastAnimationFrame_ = -1;
-    bool animationWasActive_ = false;               // render thread only
+    bool animationWasActive_ = false;               // display thread only
 };

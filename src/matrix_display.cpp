@@ -2,6 +2,7 @@
 #include <array>
 #include <algorithm>
 #include <filesystem>
+#include <unistd.h>
 #include <iomanip>
 
 /**
@@ -202,51 +203,102 @@ void MatrixDisplay::maybeStartIdleAnimation(std::chrono::steady_clock::time_poin
         return;
     }
 
-    {
-        std::lock_guard<std::mutex> lock(animationMutex_);
-        if (activeAnimation_ != nullptr && !activeIsIdle_) {
-            // An authentication animation is playing: never interrupt it. This idle slot is skipped,
-            // so the clock returns normally after the authentication animation and the next idle
-            // animation follows the regular cadence.
-            std::cout << "Animated GIF: periodic idle slot skipped (authentication animation active)" << std::endl;
-            return;
-        }
-        activeAnimation_ = idle;
-        activeIsIdle_ = true;
-        animationOverlayName_.clear();
-        animationPlayMs_ = kIdleAnimationMs;
-        animationStart_ = now;
-        ++animationGeneration_;
+    if (authenticationActive_) {
+        // An authentication attempt is running: skip this idle slot.
+        std::cout << "Animated GIF: periodic idle slot skipped (authentication active)" << std::endl;
+        return;
     }
+    if (activeAnimation_ != nullptr && !activeIsIdle_) {
+        // An authentication animation is playing: never interrupt it. This idle slot is skipped,
+        // so the clock returns normally after the authentication animation and the next idle
+        // animation follows the regular cadence.
+        std::cout << "Animated GIF: periodic idle slot skipped (authentication animation active)" << std::endl;
+        return;
+    }
+    activeAnimation_ = idle;
+    activeIsIdle_ = true;
+    animationOverlayName_.clear();
+    animationPlayMs_ = kIdleAnimationMs;
+    animationStart_ = now;
+    ++animationGeneration_;
     std::cout << "Animated GIF: playing periodic " << (daytime ? "daytime" : "nighttime") << " idle animation '"
               << idle->path << "'" << std::endl;
 }
 
-void MatrixDisplay::startAnimation(const GifAnimation* animation, const std::string& overlayName)
+void MatrixDisplay::requestAnimation(RequestKind kind, const std::string& overlayName)
 {
-    if (!animatedGifEnabled_ || animation == nullptr || animation->empty()) {
+    if (!animatedGifEnabled_ || !running_.load(std::memory_order_acquire)) {
         return;
     }
     {
         std::lock_guard<std::mutex> lock(animationMutex_);
-        // Authentication animations always take priority and immediately replace a running idle animation.
-        activeAnimation_ = animation;
-        activeIsIdle_ = false;
-        animationPlayMs_ = animation->totalDurationMs;
-        animationOverlayName_ = overlayName;
-        animationStart_ = std::chrono::steady_clock::now();
-        ++animationGeneration_;
+        pendingRequest_ = kind;
+        pendingOverlayName_ = overlayName;
     }
+    animationCv_.notify_one();
 }
 
 void MatrixDisplay::showAuthSuccess(const std::string& userName)
 {
-    startAnimation(&successAnimation_, userName);
+    requestAnimation(RequestKind::Success, userName);
 }
 
 void MatrixDisplay::showAuthFailed()
 {
-    startAnimation(&failedAnimation_, "");
+    requestAnimation(RequestKind::Failed, "");
+}
+
+void MatrixDisplay::setAuthenticationActive(bool active)
+{
+    {
+        std::lock_guard<std::mutex> lock(animationMutex_);
+        authActiveRequest_ = active;
+        if (active) {
+            cancelIdleRequested_ = true;
+        }
+    }
+    animationCv_.notify_one();
+}
+
+// Display thread only.
+void MatrixDisplay::applyPendingRequests()
+{
+    RequestKind request = RequestKind::None;
+    std::string overlay;
+    bool cancelIdle = false;
+    {
+        std::lock_guard<std::mutex> lock(animationMutex_);
+        request = pendingRequest_;
+        overlay = pendingOverlayName_;
+        pendingRequest_ = RequestKind::None;
+        pendingOverlayName_.clear();
+        authenticationActive_ = authActiveRequest_;
+        cancelIdle = cancelIdleRequested_;
+        cancelIdleRequested_ = false;
+    }
+
+    if (cancelIdle && activeAnimation_ != nullptr && activeIsIdle_) {
+        // Authentication started: stop the periodic idle animation right away and return to the clock.
+        activeAnimation_ = nullptr;
+        activeIsIdle_ = false;
+        ++animationGeneration_;
+        std::cout << "Animated GIF: periodic idle animation cancelled (authentication started)" << std::endl;
+    }
+
+    if (request == RequestKind::None) {
+        return;
+    }
+    const GifAnimation* animation = request == RequestKind::Success ? &successAnimation_ : &failedAnimation_;
+    if (animation->empty()) {
+        return;
+    }
+    // Authentication animations always take priority and immediately replace a running animation.
+    activeAnimation_ = animation;
+    activeIsIdle_ = false;
+    animationPlayMs_ = animation->totalDurationMs;
+    animationOverlayName_ = overlay;
+    animationStart_ = std::chrono::steady_clock::now();
+    ++animationGeneration_;
 }
 
 void MatrixDisplay::drawNameOverlay(const std::string& name)
@@ -301,21 +353,11 @@ void MatrixDisplay::drawNameOverlay(const std::string& name)
 
 void MatrixDisplay::renderAnimation(std::chrono::steady_clock::time_point now)
 {
-    const GifAnimation* animation = nullptr;
-    std::string overlay;
-    std::chrono::steady_clock::time_point start;
-    uint64_t generation = 0;
-    int playMs = 0;
-    bool idle = false;
-    {
-        std::lock_guard<std::mutex> lock(animationMutex_);
-        animation = activeAnimation_;
-        overlay = animationOverlayName_;
-        start = animationStart_;
-        generation = animationGeneration_;
-        playMs = animationPlayMs_;
-        idle = activeIsIdle_;
-    }
+    const GifAnimation* animation = activeAnimation_;
+    const std::string& overlay = animationOverlayName_;
+    const std::chrono::steady_clock::time_point start = animationStart_;
+    const int playMs = animationPlayMs_;
+    const bool idle = activeIsIdle_;
     if (animation == nullptr || animation->empty()) {
         return;
     }
@@ -324,10 +366,8 @@ void MatrixDisplay::renderAnimation(std::chrono::steady_clock::time_point now)
     if (elapsedMs >= playMs) {
         // Playback finished (one full cycle for auth animations, ~15 s for idle animations):
         // hand back to the clock on the next tick.
-        std::lock_guard<std::mutex> lock(animationMutex_);
-        if (animationGeneration_ == generation) {
-            activeAnimation_ = nullptr;
-        }
+        activeAnimation_ = nullptr;
+        activeIsIdle_ = false;
         return;
     }
 
@@ -347,6 +387,7 @@ void MatrixDisplay::renderAnimation(std::chrono::steady_clock::time_point now)
         }
     }
 
+    const uint64_t generation = animationGeneration_;
     if (generation == renderedGeneration_ && frameIndex == lastAnimationFrame_) {
         return; // same animation frame still showing
     }
@@ -376,17 +417,15 @@ void MatrixDisplay::render()
         return;
     }
 
+    // Always consume pending requests/flags (even with animations disabled) so the
+    // display thread never spins on an unconsumed wake-up condition.
+    applyPendingRequests();
+
     if (animatedGifEnabled_) {
         maybeStartIdleAnimation(std::chrono::steady_clock::now());
-        bool active = false;
-        {
-            std::lock_guard<std::mutex> lock(animationMutex_);
-            active = activeAnimation_ != nullptr;
-        }
-        if (active) {
+        if (activeAnimation_ != nullptr) {
             renderAnimation(std::chrono::steady_clock::now());
             // renderAnimation may have ended the animation; if it is still active, skip the clock.
-            std::lock_guard<std::mutex> lock(animationMutex_);
             if (activeAnimation_ != nullptr) {
                 return;
             }
@@ -521,9 +560,35 @@ bool MatrixDisplay::start()
     lastRenderedMinute_ = -1;
     lastRenderedName_.clear();
 
+    {
+        std::lock_guard<std::mutex> lock(animationMutex_);
+        displayStop_ = false;
+        pendingRequest_ = RequestKind::None;
+        cancelIdleRequested_ = false;
+    }
     running_.store(true, std::memory_order_release);
-    executor_.start(std::chrono::milliseconds(intervalMs_), [this]() { render(); });
+    displayThread_ = std::thread([this]() { displayLoop(); });
     return true;
+}
+
+void MatrixDisplay::displayLoop()
+{
+    const auto tick = std::chrono::milliseconds(std::max(1, intervalMs_));
+    while (true) {
+        {
+            std::unique_lock<std::mutex> lock(animationMutex_);
+            // Wake immediately on a new request, an authentication state change or stop;
+            // otherwise tick at the render interval.
+            animationCv_.wait_for(lock, tick, [this]() {
+                return displayStop_ || pendingRequest_ != RequestKind::None || cancelIdleRequested_ ||
+                       authActiveRequest_ != authenticationActive_;
+            });
+            if (displayStop_) {
+                return;
+            }
+        }
+        render();
+    }
 }
 
 void MatrixDisplay::stop()
@@ -532,7 +597,14 @@ void MatrixDisplay::stop()
         return;
     }
     running_.store(false, std::memory_order_release);
-    executor_.stop();
+    {
+        std::lock_guard<std::mutex> lock(animationMutex_);
+        displayStop_ = true;
+    }
+    animationCv_.notify_all();
+    if (displayThread_.joinable()) {
+        displayThread_.join();
+    }
     if (matrix_) {
         matrix_->Clear();
         delete matrix_;

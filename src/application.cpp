@@ -63,6 +63,8 @@ constexpr int kMaxCameraReconnectFailures = 2;  // failed reconnects before the 
 constexpr int kMaxAuthAttempts = 3;             // initial attempt + up to 2 immediate retries on NoFaceDetected / FaceIsNotFrontal
 constexpr int kAuthRetryDelayMs = 250;          // pause between immediate retry attempts
 constexpr int kShortLockoutCapSec = 2;          // shorter lockout when only NoFaceDetected / FaceIsNotFrontal occurred
+constexpr int kSuccessLockoutSec = 1;           // after Success only a short anti-bounce guard, so the next person can
+                                                // authenticate while the success animation is still playing
 
 bool isRetryableNoFaceStatus(RealSenseID::AuthenticateStatus status)
 {
@@ -672,9 +674,17 @@ void Application::onPresenceDetected(const WPIWfiStatus& wfiStatus)
         return;
     }
 
+    // Non-blocking: cancels a running periodic idle animation so the display is free for the result.
+    if (matrixDisplay_) {
+        matrixDisplay_->setAuthenticationActive(true);
+    }
+
     RealSenseID::Status authCallStatus = RealSenseID::Status::Ok;
     for (int attempt = 0; attempt < kMaxAuthAttempts; ++attempt) {
         if (interruptRequested_.load(std::memory_order_acquire)) {
+            if (matrixDisplay_) {
+                matrixDisplay_->setAuthenticationActive(false);
+            }
             authenticationInProgress_.store(false, std::memory_order_release);
             return;
         }
@@ -704,6 +714,9 @@ void Application::onPresenceDetected(const WPIWfiStatus& wfiStatus)
             constexpr int kSleepStepMs = 50;
             for (int slept = 0; slept < kAuthRetryDelayMs; slept += kSleepStepMs) {
                 if (interruptRequested_.load(std::memory_order_acquire)) {
+                    if (matrixDisplay_) {
+                        matrixDisplay_->setAuthenticationActive(false);
+                    }
                     authenticationInProgress_.store(false, std::memory_order_release);
                     return;
                 }
@@ -715,6 +728,9 @@ void Application::onPresenceDetected(const WPIWfiStatus& wfiStatus)
     }
 
     if (interruptRequested_.load(std::memory_order_acquire)) {
+        if (matrixDisplay_) {
+            matrixDisplay_->setAuthenticationActive(false);
+        }
         authenticationInProgress_.store(false, std::memory_order_release);
         return;
     }
@@ -738,9 +754,15 @@ void Application::onPresenceDetected(const WPIWfiStatus& wfiStatus)
         currentLockoutSec_ = waitTimeUntilReauth_;
     } else if (lastAttemptHasResult_) {
         handleAuthenticationResult(lastAttemptStatus_, lastAttemptUserId_.c_str());
-        currentLockoutSec_ = isRetryableNoFaceStatus(lastAttemptStatus_)
-            ? std::min(waitTimeUntilReauth_, kShortLockoutCapSec)
-            : waitTimeUntilReauth_;
+        if (lastAttemptStatus_ == RealSenseID::AuthenticateStatus::Success) {
+            // No penalty after a successful authentication: only a short anti-bounce guard.
+            currentLockoutSec_ = std::min(waitTimeUntilReauth_, kSuccessLockoutSec);
+        } else if (isRetryableNoFaceStatus(lastAttemptStatus_)) {
+            currentLockoutSec_ = std::min(waitTimeUntilReauth_, kShortLockoutCapSec);
+        } else {
+            // Forbidden, Spoof and other unsuccessful results: full penalty lockout.
+            currentLockoutSec_ = waitTimeUntilReauth_;
+        }
     } else {
         currentLockoutSec_ = waitTimeUntilReauth_;
     }
@@ -750,6 +772,9 @@ void Application::onPresenceDetected(const WPIWfiStatus& wfiStatus)
     if (sendSnapshot_ && useTelegram_) {
         // Offload the snapshot + Telegram upload so it never delays reauthentication.
         enqueueNotification([this]() { takeSnapshotAndSend(); });
+    }
+    if (matrixDisplay_) {
+        matrixDisplay_->setAuthenticationActive(false);
     }
     authenticationInProgress_.store(false, std::memory_order_release);
 }
