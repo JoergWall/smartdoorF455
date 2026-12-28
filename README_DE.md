@@ -547,6 +547,36 @@ console=serial0,115200 console=tty1 root=PARTUUID=e0d8ecc0-02 rootfstype=ext4 fs
 
 Dies wird nach einem Neustart wirksam und hilft, ein Flackern der LED-Matrix zu vermeiden. Das Startskript bindet den Prozess beim Start mit `taskset` an den isolierten Kern (mit `--no-taskset` deaktivierbar). Für den Systemdienst entfernen Sie in der systemd-Unit das `#` vor `CPUAffinity=3`.
 
+### Fester CPU-Takt (kein LED-Flackern)
+
+Die LED-Bibliothek misst sehr kurze Leuchtpulse mit einer Zählschleife. Ändert sich der CPU-Takt, werden die Pulse länger oder kürzer und die Helligkeit flackert. Raspberry Pi OS ändert den Takt standardmäßig mehrmals pro Sekunde. Mit festem Takt ist das Bild ruhig; auf einem Raspberry Pi 4 genügen 900 MHz (getestet mit `limit_refresh_hz = 100`; 150 Hz sind bei diesem Takt grenzwertig).
+
+900 MHz dauerhaft einstellen (Werte in kHz, gilt ab jedem Systemstart):
+
+```bash
+sudo tee /etc/tmpfiles.d/smartdoorF455-cpufreq.conf <<'EOF'
+w /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq - - - - 900000
+w /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq - - - - 900000
+EOF
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/smartdoorF455-cpufreq.conf
+```
+
+**Takt vorübergehend ändern**, zum Beispiel um die Software schneller zu bauen. Das gilt für den ganzen Rechner und bis zum nächsten Neustart:
+
+```bash
+# verfügbare Werte und aktuellen Takt anzeigen
+cat /sys/devices/system/cpu/cpufreq/policy0/scaling_available_frequencies
+cat /sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq
+
+# fest auf 1800 MHz (jeder verfügbare Wert ist möglich)
+echo 1800000 | sudo tee /sys/devices/system/cpu/cpufreq/policy0/scaling_{max,min}_freq
+
+# zurück zur dauerhaften Einstellung
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/smartdoorF455-cpufreq.conf
+```
+
+Setzen Sie Minimum und Maximum immer auf denselben Wert, sonst wechselt der Takt wieder und die LEDs flackern. Der Dienst läuft beim Umstellen weiter. Bei niedrigerem Takt wirken dunkle Farben etwas heller.
+
 ## ♻️ Status der Intel RealSense ID F455
 
 Intel hat die RealSense ID F455 am [28. Februar 2022 eingestellt](https://www.therobotreport.com/wp-content/uploads/2021/09/intel-realsense-end-of-life.pdf). Diese End-of-Life-Entscheidung wurde später (2024) zurückgenommen, die gesamte RealSense-Kameralinie in eine eigenständige [RealSense-Gesellschaft](https://realsenseai.com/) ausgegliedert und der Kamera glücklicherweise neues Leben eingehaucht. Die aktuellsten Informationen zu den Produkten der Gesichtsauthentifizierung finden Sie [hier](https://realsenseai.com/facial-authentication/).

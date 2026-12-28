@@ -544,6 +544,36 @@ console=serial0,115200 console=tty1 root=PARTUUID=e0d8ecc0-02 rootfstype=ext4 fs
 
 This takes effect after a reboot and helps prevent LED-matrix flicker. The launcher script pins the process to the isolated CPU using `taskset` when starting (disable with `--no-taskset`). For the system service, uncomment `CPUAffinity=3` in the systemd unit.
 
+### Fixed CPU clock (no LED flicker)
+
+The LED library times very short light pulses with a counting loop. When the CPU clock changes, the pulses get longer or shorter and the brightness flickers. By default, Raspberry Pi OS changes the clock several times per second. With a fixed clock the image is steady; 900 MHz is enough on a Raspberry Pi 4 (tested with `limit_refresh_hz = 100`; 150 Hz is close to the limit at this clock).
+
+Set 900 MHz permanently (values in kHz, applied at every boot):
+
+```bash
+sudo tee /etc/tmpfiles.d/smartdoorF455-cpufreq.conf <<'EOF'
+w /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq - - - - 900000
+w /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq - - - - 900000
+EOF
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/smartdoorF455-cpufreq.conf
+```
+
+**Change the clock temporarily**, for example to build the software faster. This applies to the whole computer and lasts until the next reboot:
+
+```bash
+# show the available and the current clock
+cat /sys/devices/system/cpu/cpufreq/policy0/scaling_available_frequencies
+cat /sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq
+
+# fixed at 1800 MHz (any available value works)
+echo 1800000 | sudo tee /sys/devices/system/cpu/cpufreq/policy0/scaling_{max,min}_freq
+
+# back to the permanent setting
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/smartdoorF455-cpufreq.conf
+```
+
+Always set minimum and maximum to the same value; otherwise the clock changes again and the LEDs flicker. The service keeps running while you change the clock. At a lower clock, dark colors look a little brighter.
+
 ## ♻️ Intel RealSense ID F455 Status
 
 Intel [discontinued the RealSense ID F455 on February 28, 2022](https://www.therobotreport.com/wp-content/uploads/2021/09/intel-realsense-end-of-life.pdf). It later reversed that end-of-life decision (2024), spun the entire RealSense camera line off into a separate [RealSense corporation](https://realsenseai.com/), and happily breathed new life into the camera. The most up-to-date information on the facial-authentication products is [here](https://realsenseai.com/facial-authentication/).
