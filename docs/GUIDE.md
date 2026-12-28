@@ -29,9 +29,12 @@ the display (LED matrix).
 
 ```mermaid
 flowchart TD
-    A[Presence sensor GPIO edge] --> B{onPresenceDetected}
-    B -->|another auth running| X[ignore]
-    B -->|within reauth cooldown| X
+    A[Presence sensor GPIO edge] --> B{PresenceTrigger}
+    B -->|auth running or cooldown| W[remember until cooldown ends]
+    W -->|nobody there any more| X[drop]
+    W -->|still there| C
+    P[Presence watcher: still there after no-face result] --> B
+    B -->|within 1 s after success| X
     B -->|ok| C[FaceAuthenticator.Authenticate]
     C --> D{Result}
     D -->|Success| E[publishDoorOpen  MQTT 'open']
@@ -49,53 +52,71 @@ Called once from `main()` with the path to `config.toml`:
 
 1. **Load config** — parse the TOML file (`Config::loadFile`). Any subsequent
    lookup falls back to a documented default if the key is missing.
-2. **GPIO** (`initWiringPi`) — set up WiringPi in BCM pin mode, configure the
-   sensor pin as input with the configured pull-up/down, and register
-   `presenceDetectedCallback` as an interrupt handler on **both** signal edges.
-3. **Camera** (`initCamera`) — discover the RealSense ID device, connect over
+2. **Camera** (`initCamera`) — discover the RealSense ID device, connect over
    its serial port, and push the device configuration (rotation, security
    level, algo flow, …) derived from the `[camera]` section.
-4. **MQTT** (`initMosquitto`, optional) — connect to the broker and subscribe to
-   the door/control topics.
-5. **Telegram** (`initTelegram`, optional) — create the bot with a bounded HTTP
+3. **MQTT** (`initMosquitto`, optional) — connect to the broker in the
+   background, subscribe to the door/control topics and, if enabled, announce
+   the device to Home Assistant (see [1.8](#18-home-assistant)).
+4. **Telegram** (`initTelegram`, optional) — create the bot with a bounded HTTP
    timeout and send a "started" message.
-6. **LED matrix** (`MatrixDisplay::start`) — load fonts and start the render
-   loop. If the panel or fonts are unavailable it **degrades gracefully** to
-   headless mode (the rest of the app keeps working).
-7. **Notification worker** — start the background thread that performs all
-   Telegram / snapshot I/O (see [1.5](#15-the-notification-worker)).
+5. **LED matrix** (`MatrixDisplay::start`) — load fonts and GIFs and start the
+   render loop. If the panel or fonts are unavailable it **degrades gracefully**
+   to headless mode (the rest of the app keeps working).
+6. **Worker threads** — notification worker (all Telegram / snapshot I/O, see
+   [1.5](#15-the-notification-worker)), Home Assistant heartbeat and
+   authentication thread.
+7. **GPIO** (`initWiringPi`) — configure the sensor pin and register
+   `presenceDetectedCallback` as an interrupt handler on the edge selected by
+   `gpio_sensor_edge` (default: falling, 10 ms debounce). This happens last, once
+   everything a sensor signal may use is ready. The presence watcher starts
+   right after it.
 
 If any *required* step fails, `initialize()` returns `false` and the process
 exits with a non-zero status.
 
 ### 1.3 Main loop — `Application::run()`
 
-`run()` installs handlers for `SIGINT`/`SIGTERM` and then simply waits until an
-interrupt is requested. All real work happens on other threads:
+`run()` installs handlers for `SIGINT`/`SIGTERM`, reports readiness to systemd
+and then waits until an interrupt is requested. Every 30 s it pings the systemd
+watchdog, unless an authentication call hangs. All real work happens on other
+threads:
 
-- the **WiringPi interrupt thread** (presence → authentication),
-- the **matrix render thread** (periodic clock/name drawing),
-- the **notification worker thread** (Telegram/snapshot).
+- the **WiringPi interrupt thread** (logs and hands over sensor edges),
+- the **authentication thread** (runs every recognition attempt),
+- the **presence watcher** (`PeriodicExecutor`, checks every 100 ms whether
+  somebody is still there),
+- the **matrix render thread** (clock, name and animations),
+- the **notification worker thread** (Telegram/snapshot),
+- the **heartbeat thread** (Home Assistant health message).
 
-### 1.4 A recognition attempt — `onPresenceDetected()`
+### 1.4 A recognition attempt — `onPresenceDetected()` → `runAuthentication()`
 
-Runs on the WiringPi interrupt thread whenever the sensor changes state:
+`onPresenceDetected()` runs on the WiringPi interrupt thread for every sensor
+edge. It only asks `PresenceTrigger` what to do, logs the decision and wakes the
+authentication thread. Animations on the LED matrix never delay this.
 
-1. **Concurrency guard** — an atomic flag rejects re-entry while an attempt is
-   already in progress.
-2. **Reauthentication cooldown** — after the first attempt, a new one is only
-   allowed once `wait_time_until_reauthentication` seconds have elapsed since
-   the previous trigger.
+1. **Idle** — the attempt starts immediately.
+2. **Attempt running or cooldown active** — the edge is remembered. When the
+   cooldown is over, the attempt starts if somebody is still in front of the
+   sensor; otherwise the edge is dropped. The cooldown is 1 s after a success,
+   2 s after "no face"/"not frontal", and `wait_time_until_reauthentication`
+   otherwise. Edges within the 1 s after a success are ignored, so the door opens
+   only once. A person who stays in front of the sensor causes no new edge. After
+   "no face"/"not frontal" the presence watcher therefore requests up to 5
+   automatic retries while the sensor stays active, never after a success or a
+   rejection.
 3. **Authenticate** — call the RealSense ID SDK synchronously; it invokes
    `AuthCallback` which forwards the result to
    `Application::handleAuthenticationResult`.
 4. On **Success**: remember the user name (shown on the matrix for 5 s), publish
    the door-open command over MQTT, and queue a Telegram "Door opened for …"
    message. On **failure**: queue an "unauthorized" Telegram message.
-5. If snapshots are enabled, **enqueue** a snapshot+upload task.
+5. If snapshots are enabled, **enqueue** a snapshot+upload task (not repeated for
+   automatic retries that still see no face).
 
-> **Why the snapshot/Telegram work is queued, not run inline:** the interrupt
-> thread is the *only* thread that can react to the presence sensor. Doing a
+> **Why the snapshot/Telegram work is queued, not run inline:** the authentication
+> thread is the *only* thread that runs recognition attempts. Doing a
 > network upload there once froze recognition for up to two minutes when the
 > Telegram request stalled. Offloading that work to the notification worker
 > keeps re-authentication responsive — the only wait between attempts is the
@@ -118,28 +139,50 @@ draws, on a 64×32 RGB panel:
 - the current time (`HH:MM`), weekday and date, and
 - the most recently authenticated user name, for a few seconds after a success.
 
+With `animated_gif = true` it also plays GIFs: one after a successful and one
+after a failed authentication, and every `animated_gif_frequency` minutes an idle
+animation, chosen by an offline sunrise/sunset calculation. A sensor signal
+aborts an idle animation.
+
 The name is provided through a thread-safe callback into the `Application`, which
 auto-expires it after `NAME_DISPLAY_TIMEOUT_SEC` (5 s).
 
 ### 1.7 Shutdown — `cleanup()`
 
 On `SIGINT`/`SIGTERM` the wait loop exits and `cleanup()` runs (guarded so it
-only runs once): stop the notification worker, stop the matrix, disconnect MQTT,
-and disconnect the camera.
+only runs once): stop the sensor interrupt, wait for a running recognition
+attempt, stop the notification worker, stop the matrix, disconnect MQTT, and
+disconnect the camera.
+
+### 1.8 Home Assistant
+
+With `[home_assistant] enabled = true` the application publishes MQTT discovery
+messages below `discovery_prefix`, so the device appears in Home Assistant
+without further configuration. It uses these topics:
+
+| Topic | Content |
+|-------|---------|
+| `<base_topic>/status` | `online`, or `offline` (also as MQTT Last Will) |
+| `<base_topic>/event` | last event as JSON |
+| `<base_topic>/last_user` | last recognized user |
+| `<base_topic>/health` | camera state, consecutive failures, number of snapshots, uptime; sent every `heartbeat_interval_s` |
 
 ---
 
 ## 2. Code structure
 
 All application source lives in [`src/`](../src). It is a small, focused C++17
-codebase (~1.2k lines) split by responsibility:
+codebase split by responsibility:
 
 | File | Responsibility |
 |------|----------------|
 | [`main.cpp`](../src/main.cpp) | Entry point. Resolves the config path (arg or `./config.toml`) and runs the `Application`. |
 | [`application.hpp`](../src/application.hpp) / [`application.cpp`](../src/application.cpp) | The orchestration layer — `Application`, the SDK callback bridge `AuthCallback`, the GPIO trampoline `presenceDetectedCallback`, and the notification worker. |
+| [`presence_trigger.hpp`](../src/presence_trigger.hpp) | `PresenceTrigger` — decides when a sensor signal starts an authentication (cooldown, remembered signals, automatic retries). No hardware or threads, therefore unit-tested. |
 | [`config.hpp`](../src/config.hpp) / [`config.cpp`](../src/config.cpp) | `Config` — typed access to TOML values (`getBool/getInt/getLong/getString/getColor`) and translation of the `[camera]` section into a RealSense ID `DeviceConfig`. |
 | [`matrix_display.hpp`](../src/matrix_display.hpp) / [`matrix_display.cpp`](../src/matrix_display.cpp) | `MatrixDisplay` — LED panel setup, font resolution, and the clock/name render loop, with a safe headless fallback. |
+| [`gif_animation.hpp`](../src/gif_animation.hpp) / [`gif_animation.cpp`](../src/gif_animation.cpp) | Loads GIF files for the LED panel. |
+| [`solar.hpp`](../src/solar.hpp) / [`solar.cpp`](../src/solar.cpp) | Sunrise/sunset calculation for the day and night animations. |
 
 ### 2.1 Key types
 
@@ -153,8 +196,8 @@ codebase (~1.2k lines) split by responsibility:
   [toml++](https://github.com/marzer/tomlplusplus): every getter takes a
   dotted path (e.g. `"camera.security_level"`) and a default.
 - **`MatrixDisplay`** — wraps
-  [rpi-rgb-led-matrix](https://github.com/hzeller/rpi-rgb-led-matrix) and a
-  periodic executor; it reads its colors/mapping from the `[matrix_options]`
+  [rpi-rgb-led-matrix](https://github.com/hzeller/rpi-rgb-led-matrix) and runs its
+  own render thread; it reads its colors/mapping from the `[matrix_options]`
   section.
 
 ### 2.2 Threading model
@@ -162,19 +205,23 @@ codebase (~1.2k lines) split by responsibility:
 | Thread | Created by | Does |
 |--------|-----------|------|
 | main | `main()` | init, then waits for shutdown |
-| WiringPi interrupt | `wiringPiISR2` | presence → `Authenticate` → result fan-out (fast, non-blocking) |
-| matrix render | `PeriodicExecutor` | draws the clock/name every `update_interval_ms` |
+| WiringPi interrupt | `wiringPiISR2` | logs each sensor edge and wakes the authentication thread |
+| authentication | `Application` | `Authenticate` → result fan-out, cooldown |
+| presence watcher | `PeriodicExecutor` | every 100 ms: is somebody still there after a no-face result? |
+| matrix render | `MatrixDisplay` | draws the clock/name and animations |
 | notification worker | `Application` | snapshot capture + all Telegram sends |
+| heartbeat | `Application` | Home Assistant health message |
 
-The recognized-name state is shared between the interrupt thread (writer) and
-the render thread (reader) under a mutex; the notification queue has its own
-mutex + condition variable.
+The recognized-name state is shared between the authentication thread (writer)
+and the render thread (reader) under a mutex; the trigger state is shared by the
+interrupt, watcher and authentication threads under its own mutex; the
+notification queue has its own mutex + condition variable.
 
 ### 2.3 External dependencies
 
 Pulled in automatically by CMake (`FetchContent` / `ExternalProject`), so a
 clean checkout builds without manual dependency installation beyond the system
-libraries (OpenCV, OpenSSL, mosquitto, Boost):
+libraries (OpenCV, OpenSSL, mosquitto, Boost, libcurl, GraphicsMagick):
 
 RealSense ID SDK, tgbot-cpp (Telegram), toml++, WiringPi, rpi-rgb-led-matrix,
 and PeriodicExecutor. See the header comment in
@@ -187,6 +234,10 @@ smartdoorF455/
 ├── src/            application source + CMake + Doxygen config
 ├── bin/            run scripts, config.toml(.example), and the built binary
 ├── fonts/          BDF fonts for the LED matrix (copied here at build time)
+├── gif/            animations for the LED matrix
+├── tests/          unit tests
+├── systemd/        unit file of the system service
+├── install.sh      installs the program as a system service
 ├── log/            runtime logs + PID file (git-ignored)
 ├── docs/           generated API docs (html/latex) + this guide
 ├── build/          CMake build tree (git-ignored)
@@ -234,25 +285,44 @@ $EDITOR bin/config.toml
 Sections (all keys have safe defaults; see the example file for inline docs):
 
 - **`[raspi]`** — `gpio_sensor_pin`, `gpio_sensor_pull`
-  (`0`=off/`1`=down/`2`=up), and `wait_time_until_reauthentication` (seconds of
+  (`0`=off/`1`=down/`2`=up), `gpio_sensor_edge` (`"falling"`/`"rising"`/`"both"`),
+  and `wait_time_until_reauthentication` (seconds of
   cooldown between attempts).
 - **`[camera]`** — `camera_rotation`, `security_level`, `algo_flow`,
   `dump_mode`, `matcher_confidence_level`, `frontal_face_policy`, `max_spoofs`,
   `gpio_auth_toggling`. These map directly onto the RealSense ID device config.
 - **`[matrix_options]`** — `hardware_mapping`, `brightness`,
-  `pixel_mapper_config`, the various `*_color` triples, `update_interval_ms`,
+  `limit_refresh_hz`, `pixel_mapper_config`, the various `*_color` triples,
+  `update_interval_ms`, the `animated_gif*`/`animgif_*` keys, `latitude`/`longitude`,
   and an optional `font_dir` (leave unset to auto-locate the fonts).
 - **`[mosquitto]`** — `use_mosquitto`, `host`, `port`, `keepalive`,
-  `topic_door` (where the `open` command is published) and `topic_control`.
+  `username`, `password`, `topic_door` (where the `open` command is published) and
+  `topic_control`.
 - **`[telegram]`** — `use_telegram`, `bot_token`, `chat_id`, and
   `send_snapshot` (send a photo of each attempt — mind privacy/GDPR).
+- **`[snapshots]`** — `max_snapshots` and `retention_days` limit the stored photos.
+- **`[home_assistant]`** — `enabled`, `discovery_prefix`, `base_topic`,
+  `device_name`, `heartbeat_interval_s`.
 
 > `bin/config.toml` is git-ignored because it contains secrets (bot token). Keep
 > only `bin/config.toml.example` under version control.
 
 ### 3.4 Run
 
-Use the management script in [`bin/`](../bin):
+**As a system service** (recommended): [`install.sh`](../install.sh) installs the
+program to `/usr/local`, the configuration to `/etc/smartdoorF455` and the
+snapshots to `/var/lib/smartdoorF455`; the service runs as the system user
+`smartdoor`. The steps are in the
+[README](../README.md#install-as-a-system-service). Afterwards:
+
+```bash
+systemctl status smartdoorF455
+sudo systemctl restart smartdoorF455   # e.g. after a configuration change
+journalctl -u smartdoorF455 -f         # follow the log
+```
+
+**From the project directory** (development): stop the service first, then use
+the management script in [`bin/`](../bin):
 
 ```bash
 cd bin
@@ -265,10 +335,12 @@ cd bin
 
 Options: `--config PATH`, `--logdir PATH`, `--no-taskset`.
 
-- Logs and the PID file are written to [`log/`](../log) at the project root.
-- Snapshots (if enabled) are written under `~/smartdoorF455/snapshots`.
+- With the script, logs and the PID file are written to [`log/`](../log) at the project root.
+- Snapshots (if enabled) are written under `~/smartdoorF455/snapshots`, or under
+  `/var/lib/smartdoorF455/snapshots` when installed as a service with
+  [`install.sh`](../install.sh) (see the README).
 - For flicker-free LED output the binary wants the `cap_sys_nice` capability;
-  the start script offers to set it (needs `sudo`). Without it the matrix still
+  the systemd unit grants it, the start script offers to set it (needs `sudo`). Without it the matrix still
   works but colors may be less stable.
 
 ### 3.5 Behavior you will observe
@@ -278,8 +350,10 @@ Options: `--config PATH`, `--logdir PATH`, `--no-taskset`.
   ~5 s, and (if enabled) a Telegram message/photo arrives.
 - On no match / no face: nothing opens; an "unauthorized" Telegram message is
   sent if enabled.
-- A new attempt is possible once the `wait_time_until_reauthentication` cooldown
-  elapses and the sensor fires again.
+- If your face was not recognized as a face yet, just stay there and look into the
+  camera: up to 5 further attempts start automatically.
+- After a rejection a new attempt needs a new sensor signal; it starts once the
+  `wait_time_until_reauthentication` cooldown has elapsed.
 
 ### 3.6 Troubleshooting
 
@@ -287,14 +361,16 @@ Options: `--config PATH`, `--logdir PATH`, `--no-taskset`.
 |---------|--------------------|
 | "No RealSenseID devices found" | Camera not detected on USB; re-seat, check `lsusb`, check permissions on the serial device. |
 | Matrix stays blank, log says "failed to load matrix fonts" | Fonts not found; ensure [`fonts/`](../fonts) exists (rebuild regenerates it) or set `matrix_options.font_dir`. |
-| Colors flicker | Run with `cap_sys_nice` (the start script sets it) or as root. |
+| Colors flicker | Run as the system service, or with `cap_sys_nice` (the start script sets it). |
 | Door never opens on success | Check `[mosquitto]` broker reachability and that `topic_door` drives your relay. |
 | Telegram messages missing | Verify `bot_token`/`chat_id`; the bot must be a member of the target chat. |
-| Can't re-authenticate immediately | Expected: the `wait_time_until_reauthentication` cooldown must pass and the sensor must fire again. |
+| Can't re-authenticate immediately | Look for `Presence:` lines in the log: they show for every sensor signal whether it started an attempt, was remembered or was ignored. No line means the sensor did not fire. |
 
-### 3.7 Regression test for the run script
+### 3.7 Tests
 
 ```bash
+ctest --test-dir build         # unit tests, no hardware needed
+
 cd bin
 ./test_run_smartdoorF455.sh    # exercises start/status/stop with a stub binary
 ```

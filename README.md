@@ -39,6 +39,7 @@ With the introduction of the iPhone X in September 2017, Apple established authe
 - [🧑‍🤝‍🧑 Enrolling Faces](#-enrolling-faces)
 - [🚪 Opening the Door](#-opening-the-door)
 - [📡 Mosquitto MQTT Broker](#-mosquitto-mqtt-broker)
+- [🏠 Home Assistant](#-home-assistant)
 - [🔒 Camera Security](#-camera-security)
 - [🚀 Optimization](#-optimization)
 - [♻️ Intel RealSense ID F455 Status](#️-intel-realsense-id-f455-status)
@@ -106,7 +107,9 @@ Because the camera has no presence detector of its own, it is triggered by an in
 
 The camera projects invisible 850 nm infrared dots onto the face, records them with two integrated full-HD cameras, and builds a three-dimensional point cloud that it compares against the stored face profiles via AI inference. Authentication takes **less than a second**; the result — in the positive case, the name of the recognized person — is transferred to the Raspberry Pi over USB. Since we use a single camera, profiles are stored locally on it. (For multiple entrances, the camera also offers a server mode where profiles live on a central server and can be shared by several cameras.)
 
-On success, the recognized name is shown on the LED matrix for a few seconds and the door is opened via an MQTT command over Wi-Fi. When idle, the matrix displays the time, the day of the week and the current date.
+On success, the recognized name is shown on the LED matrix for a few seconds and the door is opened via an MQTT command over Wi-Fi. When idle, the matrix displays the time, the day of the week and the current date, and every few minutes a GIF animation (one for the day, one for the night).
+
+The light barrier always has priority: a signal during an animation stops the animation and starts the authentication immediately. If the camera does not find a usable face, just stay there and look into the camera — up to five further attempts start automatically. After a rejection there is no automatic retry, and after a success the door is opened only once.
 
 See a demonstration on YouTube:
 
@@ -200,7 +203,8 @@ The build uses **CMake presets**. On the first configure, CMake automatically fe
 sudo apt-get update && sudo apt-get upgrade -y
 sudo apt-get install -y git cmake build-essential
 sudo apt-get install -y libopencv-dev libssl-dev libmosquitto-dev \
-                        libboost-thread-dev libboost-chrono-dev
+                        libboost-thread-dev libboost-chrono-dev \
+                        libcurl4-openssl-dev libgraphicsmagick++1-dev
 
 # 2. Get the source
 git clone https://github.com/joergwall/smartdoorF455.git
@@ -210,11 +214,35 @@ cd smartdoorF455
 cmake --preset default
 cmake --build build -j4
 
-# 4. Optional: install the binary to /usr/local/bin
-sudo cmake --install build
 ```
 
-After a successful build:
+### Install as a system service
+
+`install.sh` sets up smartdoorF455 independently of any home directory. The service runs as its own system user `smartdoor` without login.
+
+```bash
+cmake --preset release -DSMARTDOOR_RUNTIME_OUTPUT_DIRECTORY="$PWD/build-release/bin"
+cmake --build build-release -j2
+
+# Install; take over an existing configuration and old snapshots
+sudo ./install.sh --config bin/config.toml --snapshots snapshots
+
+# Check the configuration, then switch the service over and restart it
+sudoedit /etc/smartdoorF455/config.toml
+sudo ./install.sh --activate
+```
+
+| Path | Content |
+|------|---------|
+| `/usr/local/bin/smartdoorF455` | program |
+| `/usr/local/lib/smartdoorF455/` | RealSense ID library |
+| `/usr/local/share/smartdoorF455/` | GIFs, fonts, example configuration |
+| `/etc/smartdoorF455/config.toml` | configuration (never overwritten) |
+| `/var/lib/smartdoorF455/snapshots/` | snapshots |
+
+For an update, build again and run `sudo ./install.sh --activate`. Without `--activate` a running service is left alone. If the new version does not start, the script restores the previous systemd unit. `./install.sh --destdir /tmp/test` shows the result without root.
+
+After a successful developer build (step 3):
 
 - the executable is at **`bin/smartdoorF455`**,
 - the LED-matrix fonts (`6x12.bdf`, `4x6.bdf`) are copied into **`fonts/`**,
@@ -234,11 +262,13 @@ $EDITOR bin/config.toml
 
 Every key has a safe default; the example file documents each one inline. The main sections are:
 
-- **`[raspi]`** — `gpio_sensor_pin` (use `19` with the Adafruit Bonnet, otherwise `5`), `gpio_sensor_pull` (`0`=off, `1`=down, `2`=up), and `wait_time_until_reauthentication` (cooldown in seconds).
-- **`[mosquitto]`** — `use_mosquitto`, `host`, `port`, `keepalive`, `client_id`, `topic_door` (where the `open` command is published) and `topic_control`.
+- **`[raspi]`** — `gpio_sensor_pin` (use `19` with the Adafruit Bonnet, otherwise `5`), `gpio_sensor_pull` (`0`=off, `1`=down, `2`=up), `gpio_sensor_edge` (`"falling"` for the reflex sensor, `"rising"` or `"both"`), and `wait_time_until_reauthentication` (cooldown in seconds).
+- **`[mosquitto]`** — `use_mosquitto`, `host`, `port`, `keepalive`, `client_id`, `topic_door` (where the `open` command is published), `topic_control`, and optionally `username`/`password`.
 - **`[camera]`** — `camera_rotation`, `security_level`, `algo_flow`, `dump_mode`, `matcher_confidence_level`, `frontal_face_policy`, `max_spoofs`, `gpio_auth_toggling`. These map directly onto the RealSense ID device config.
-- **`[matrix_options]`** — `hardware_mapping` (`"adafruit-hat"` for the bonnet, `""` for discrete wiring), `brightness`, `pixel_mapper_config`, the various `*_color` triples and an optional `font_dir`.
+- **`[matrix_options]`** — `hardware_mapping` (`"adafruit-hat"` for the bonnet, `""` for discrete wiring), `brightness`, `limit_refresh_hz` (saves a lot of CPU load), `pixel_mapper_config`, the various `*_color` triples and an optional `font_dir`. `animated_gif`, `animated_gif_frequency` (minutes) and the GIF file names control the animations; `latitude`/`longitude` decide between day and night.
 - **`[telegram]`** — `use_telegram`, `bot_token`, `chat_id`, `send_snapshot`.
+- **`[snapshots]`** — `max_snapshots` and `retention_days` limit the stored photos.
+- **`[home_assistant]`** — `enabled`, `discovery_prefix`, `base_topic`, `device_name`, `heartbeat_interval_s`; see [Home Assistant](#-home-assistant).
 
 For example, this is roughly the configuration we run:
 
@@ -249,6 +279,7 @@ title = "TOML configuration file for smartdoorF455"
 [raspi]
 gpio_sensor_pin = 5  # 19 if the Adafruit Bonnet is used, otherwise 5
 gpio_sensor_pull = 2 # 0=PUD_OFF, 1=PUD_DOWN, 2=PUD_UP (see WiringPi)
+gpio_sensor_edge = "falling" # signal of the reflex sensor when somebody approaches
 wait_time_until_reauthentication = 5 # seconds until the next attempt is allowed
 
 [mosquitto] # MQTT used for door communication
@@ -277,6 +308,9 @@ gpio_auth_toggling = 0           # 1 = toggle GPIO after successful auth, 0 = of
                                  # when empty, fonts are auto-located
 hardware_mapping = ""            # "adafruit-hat" for the bonnet, "" for discrete wiring
 brightness = 80                  # 0..100 percent
+limit_refresh_hz = 150           # 0 = unlimited (uses a full CPU core)
+animated_gif = true              # GIF animations; see config.toml.example for the files
+animated_gif_frequency = 10      # minutes between idle animations, 0 = off
 pixel_mapper_config = "Rotate:270" # "Rotate:0" | "Rotate:90" | "Rotate:180" | "Rotate:270"
 clock_color = [255, 255, 0]      # RGB, values 0..255
 date_color = [255, 28, 0]
@@ -293,9 +327,19 @@ use_telegram = false
 send_snapshot = true # send a photo of each authentication attempt.
                      # Mind data-privacy/GDPR implications, especially if the
                      # image can include parts of non-private property.
+
+[snapshots] # optional: limit the stored photos
+max_snapshots = 200 # keep the newest 200, 0 = unlimited
+retention_days = 0  # delete photos older than N days, 0 = off
+
+[home_assistant] # optional: needs use_mosquitto = true
+enabled = true
+base_topic = "smartdoorF455"
 ```
 
-> `bin/config.toml` may contain secrets (your Telegram bot token) and is git-ignored. Keep only `bin/config.toml.example` under version control.
+> The installed service reads `/etc/smartdoorF455/config.toml` instead; restart it after a change.
+>
+> `bin/config.toml` may contain secrets (Telegram bot token, MQTT password) and is git-ignored. Keep only `bin/config.toml.example` under version control.
 
 ## 📚 Documentation
 
@@ -304,7 +348,7 @@ Two complementary documents describe the software:
 - **[docs/GUIDE.md](docs/GUIDE.md)** — a human-readable developer & user guide (application flow, code structure, threading model, troubleshooting table).
 - **Doxygen API reference** — generated from the Doxygen-style comments in the source.
 
-The source is organized into a small, focused C++17 codebase under [`src/`](src): the entry point [`src/main.cpp`](src/main.cpp), the runtime orchestration in [`src/application.cpp`](src/application.cpp) / [`src/application.hpp`](src/application.hpp), configuration handling in [`src/config.cpp`](src/config.cpp) / [`src/config.hpp`](src/config.hpp), and display rendering in [`src/matrix_display.cpp`](src/matrix_display.cpp) / [`src/matrix_display.hpp`](src/matrix_display.hpp).
+The source is organized into a small, focused C++17 codebase under [`src/`](src): the entry point [`src/main.cpp`](src/main.cpp), the runtime orchestration in [`src/application.cpp`](src/application.cpp) / [`src/application.hpp`](src/application.hpp), the decision when an authentication starts in [`src/presence_trigger.hpp`](src/presence_trigger.hpp), configuration handling in [`src/config.cpp`](src/config.cpp) / [`src/config.hpp`](src/config.hpp), and display rendering in [`src/matrix_display.cpp`](src/matrix_display.cpp) / [`src/matrix_display.hpp`](src/matrix_display.hpp).
 
 To generate the HTML API reference:
 
@@ -320,7 +364,20 @@ Then open [`docs/html/index.html`](docs/html/index.html).
 
 ## 🎈 Usage
 
-The application is managed through the launcher script in [`bin/`](bin):
+### As a system service
+
+After [installing the service](#install-as-a-system-service), systemd starts smartdoorF455 at boot and restarts it if it crashes or hangs:
+
+```bash
+systemctl status smartdoorF455        # is it running?
+sudo systemctl restart smartdoorF455  # e.g. after changing the configuration
+sudo systemctl stop smartdoorF455
+journalctl -u smartdoorF455 -f        # follow the log
+```
+
+### From the project directory
+
+For development, use the launcher script in [`bin/`](bin). Stop the service first; both need the camera and the GPIO pins.
 
 ```bash
 cd bin
@@ -450,6 +507,21 @@ mosquitto_sub -d -t "#"
 
 In [c't 6/2018, p. 164](https://www.heise.de/select/ct/2018/6/1520740468882312) (German) Jan Mahn explains MQTT in detail, including how to protect it with encryption — which we omitted here for simplicity. As a result, this solution is only as secure as your home Wi-Fi. That article is recommended reading for any maker considering MQTT.
 
+If the broker is reachable by others, create an MQTT user, set `allow_anonymous false` and enter `username` and `password` in the `[mosquitto]` section: anyone who can publish to `topic_door` can open the door.
+
+## 🏠 Home Assistant
+
+With `enabled = true` in `[home_assistant]`, smartdoorF455 announces itself through MQTT discovery. Home Assistant then shows one device with the last event, the last user, an authentication event for automations, the camera state, consecutive failures, the number of snapshots and the uptime.
+
+| Topic | Content |
+|-------|---------|
+| `smartdoorF455/status` | `online` / `offline` |
+| `smartdoorF455/event` | last event as JSON |
+| `smartdoorF455/last_user` | last recognized user |
+| `smartdoorF455/health` | camera state, failures, snapshots, uptime |
+
+Home Assistant must use the same broker. `base_topic` changes the first part of the topics.
+
 ## 🔒 Camera Security
 
 The RealSense ID SDK offers a secure communication mode that pairs the camera with the host and encrypts their communication. This prevents an uninvited guest from gaining access by quickly plugging in *another* RealSense ID camera over USB-C with their own face profiles. We did not enable this mode here for simplicity. Instructions are available upstream:
@@ -461,7 +533,7 @@ The RealSense ID SDK offers a secure communication mode that pairs the camera wi
 To reserve one of the four CPU cores exclusively for our application (and remove it from the process scheduler), edit:
 
 ```bash
-sudo nano /boot/cmdline.txt
+sudo nano /boot/firmware/cmdline.txt   # /boot/cmdline.txt on older systems
 ```
 
 Append `isolcpus=3` to the end of the single line, so it looks similar to:
@@ -470,7 +542,7 @@ Append `isolcpus=3` to the end of the single line, so it looks similar to:
 console=serial0,115200 console=tty1 root=PARTUUID=e0d8ecc0-02 rootfstype=ext4 fsck.repair=yes rootwait quiet splash plymouth.ignore-serial-consoles isolcpus=3
 ```
 
-This takes effect after a reboot and helps prevent LED-matrix flicker. The launcher script pins the process to the isolated CPU using `taskset` when starting (disable with `--no-taskset`).
+This takes effect after a reboot and helps prevent LED-matrix flicker. The launcher script pins the process to the isolated CPU using `taskset` when starting (disable with `--no-taskset`). For the system service, uncomment `CPUAffinity=3` in the systemd unit.
 
 ## ♻️ Intel RealSense ID F455 Status
 
@@ -488,9 +560,11 @@ When replicating this build (power supply, LED matrix, Pi and, optionally, matri
 
 ### Software
 
-First, check the most recent log file for informative error messages:
+First, check the log for informative error messages. The system service logs to the journal, the launcher script to `log/`:
 
 ```bash
+journalctl -u smartdoorF455 -n 100
+
 cd log
 ls -la
 more ./20211216_092446_smartdoorF455.log
@@ -498,13 +572,15 @@ more ./20211216_092446_smartdoorF455.log
 
 **`Couldn't load font files` / `failed to load matrix fonts`.** Ensure the `fonts/` directory exists and contains `6x12.bdf` and `4x6.bdf` (rebuilding regenerates it), or set `font_dir` in the `[matrix_options]` section of `bin/config.toml` to the absolute path of the fonts.
 
-**`on_result: Error`.** You wave your hand in front of the sensor, but there's no faint red glow from the camera's infrared illuminator — the camera won't start authentication. After a reboot, the camera sometimes fails to initialize on the first launch. Stop and restart the application:
+**Nothing happens at the light barrier.** Every sensor signal writes a line starting with `Presence:` to the log, saying whether it started an authentication, was remembered or was ignored. If there is no such line, the sensor did not fire: check its range, the wiring and `gpio_sensor_edge`.
+
+**`on_result: Error`.** You wave your hand in front of the sensor, but there's no faint red glow from the camera's infrared illuminator — the camera won't start authentication. After a reboot, the camera sometimes fails to initialize on the first launch. Restart the application:
 
 ```bash
-./run_smartdoorF455.sh restart
+sudo systemctl restart smartdoorF455   # or: ./run_smartdoorF455.sh restart
 ```
 
-**`initInitialise: Can't lock /var/run/pigpio.pid — cannot initialize GPIO`.** Another process is holding the GPIO. Restarting the application (as above) usually clears this.
+**Camera or GPIO busy.** Only one instance can run at a time. Stop either the system service or the instance started with the launcher script.
 
 **LED matrix stays dark.** No error in the log and the matrix is [wired correctly](https://github.com/hzeller/rpi-rgb-led-matrix/blob/master/wiring.md), yet the display remains dark? The `hardware_mapping` setting is likely wrong for your wiring. Set it in the `[matrix_options]` section of `bin/config.toml`: use `"adafruit-hat"` with the Adafruit Bonnet, or `""` (empty) for [discrete wiring](#wiring), then restart.
 
