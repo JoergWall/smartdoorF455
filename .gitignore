@@ -18,7 +18,7 @@ external/
 # Local configuration and every backup/variant of it (may contain secrets).
 bin/config.toml*
 !bin/config.toml.example
-build-release/
+build-*/
 
 # Generated Doxygen output
 docs/html/

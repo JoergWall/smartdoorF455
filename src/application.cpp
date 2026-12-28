@@ -1390,6 +1390,11 @@ std::string Application::getHomeDirectory() const
 
 std::string Application::getSnapshotDirectory() const
 {
+    // Set by systemd (StateDirectory=) for the installed service, e.g. /var/lib/smartdoorF455.
+    const char* stateDir = std::getenv("STATE_DIRECTORY");
+    if (stateDir != nullptr && *stateDir != '\0') {
+        return std::string(stateDir) + "/snapshots";
+    }
     return getHomeDirectory() + "/smartdoorF455/snapshots";
 }
 

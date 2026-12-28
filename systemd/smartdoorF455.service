@@ -11,10 +11,18 @@ Type=notify
 NotifyAccess=main
 # Restart the service if the main loop stops pinging (WATCHDOG=1 every 30 s) or an authentication call hangs.
 WatchdogSec=180
-User=joerg
-Group=joerg
-WorkingDirectory=/home/joerg/smartdoorF455/bin
-ExecStart=/home/joerg/smartdoorF455/bin/smartdoorF455 /home/joerg/smartdoorF455/bin/config.toml
+# System user without login, created by install.sh
+User=smartdoor
+Group=smartdoor
+# GPIO/LED matrix, camera serial port, camera video device
+SupplementaryGroups=gpio dialout video
+# Creates /var/lib/smartdoorF455 and passes it as STATE_DIRECTORY; snapshots are stored there
+StateDirectory=smartdoorF455
+StateDirectoryMode=0750
+# Relative "gif/..." paths in the configuration and the fonts are looked up here
+WorkingDirectory=/usr/local/share/smartdoorF455
+ExecStart=/usr/local/bin/smartdoorF455 /etc/smartdoorF455/config.toml
+ProtectHome=yes
 Restart=on-failure
 RestartSec=5
 # Real-time priority for the LED matrix refresh thread (replaces setcap cap_sys_nice)

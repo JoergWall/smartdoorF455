@@ -76,7 +76,7 @@ send_snapshot = true # send a photo of authentication attempts via given telegra
                      # Please, consider data privacy aspects of this parameter -
                      # especially if the image may include parts of non-private property
                      # or if General Data Protection Regulation (GDPR) rules may be violated.
-[snapshots] # optional: snapshot retention (snapshots are stored in ~/smartdoorF455/snapshots)
+[snapshots] # optional: snapshot retention (stored in /var/lib/smartdoorF455/snapshots when installed as a service)
 max_snapshots = 200 # keep only the newest N snapshot files (0 = unlimited)
 retention_days = 0 # additionally delete snapshots older than N days (0 = disabled)
 [home_assistant] # optional: Home Assistant MQTT integration (requires mosquitto.use_mosquitto = true)

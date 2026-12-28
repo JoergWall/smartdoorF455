@@ -237,7 +237,19 @@ target_link_libraries(${EXE_NAME} PRIVATE
 
 target_compile_options(${EXE_NAME} PRIVATE -Wall -Wextra)
 
-install(TARGETS ${EXE_NAME} DESTINATION /usr/local/bin)
+# Installation, normally started by install.sh. The component keeps the install rules of the
+# fetched dependencies out of the target system. librsid.so goes to a private directory, so
+# another version in <prefix>/lib is neither used nor overwritten.
+set_target_properties(${EXE_NAME} PROPERTIES INSTALL_RPATH "$ORIGIN/../lib/${EXE_NAME}")
+install(TARGETS ${EXE_NAME} RUNTIME DESTINATION bin COMPONENT ${EXE_NAME})
+install(TARGETS rsid LIBRARY DESTINATION lib/${EXE_NAME} COMPONENT ${EXE_NAME})
+install(DIRECTORY ${CMAKE_SOURCE_DIR}/gif ${CMAKE_SOURCE_DIR}/fonts
+    DESTINATION share/${EXE_NAME} COMPONENT ${EXE_NAME}
+    FILES_MATCHING PATTERN "*.gif" PATTERN "*.bdf")
+install(FILES ${CMAKE_SOURCE_DIR}/bin/config.toml.example
+    DESTINATION share/${EXE_NAME} COMPONENT ${EXE_NAME})
+install(FILES ${CMAKE_SOURCE_DIR}/systemd/${EXE_NAME}.service
+    DESTINATION lib/systemd/system COMPONENT ${EXE_NAME})
 
 # --- Lightweight CTest unit tests ---
 add_executable(smartdoorF455_unit_tests
