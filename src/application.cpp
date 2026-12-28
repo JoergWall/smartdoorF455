@@ -65,6 +65,7 @@ constexpr int kAuthRetryDelayMs = 250;          // pause between immediate retry
 constexpr int kShortLockoutCapSec = 2;          // shorter lockout when only NoFaceDetected / FaceIsNotFrontal occurred
 constexpr int kSuccessLockoutSec = 1;           // after Success only a short anti-bounce guard, so the next person can
                                                 // authenticate while the success animation is still playing
+constexpr int kPresencePollMs = 100;            // sensor level check for people who stay in front of the door
 
 bool isRetryableNoFaceStatus(RealSenseID::AuthenticateStatus status)
 {
@@ -303,7 +304,7 @@ bool Application::initialize(const std::string& configPath)
         return false;
     }
 
-    // Start the notification worker so Telegram/snapshot I/O runs off the interrupt thread.
+    // Start the notification worker so Telegram/snapshot I/O runs off the authentication thread.
     notificationThread_ = std::thread([this]() { notificationWorkerLoop(); });
 
     if (sendSnapshot_) {
@@ -315,8 +316,16 @@ bool Application::initialize(const std::string& configPath)
         heartbeatThread_ = std::thread([this]() { heartbeatLoop(); });
     }
 
+    authThread_ = std::thread([this]() { authWorkerLoop(); });
+
     if (!initWiringPi()) {
         return false;
+    }
+
+    // With "both" edges the active level is unknown, so there is nothing to poll.
+    if (gpioSensorEdge_ != INT_EDGE_BOTH &&
+        !presenceWatcher_.start(std::chrono::milliseconds(kPresencePollMs), [this]() { pollPresence(); })) {
+        std::cerr << "Warning: presence watcher not started; only new sensor edges trigger authentication" << std::endl;
     }
 
     return true;
@@ -381,6 +390,8 @@ void Application::cleanup()
         wiringPiISRStop(gpioSensorPin_);
         wiringPiInitialized_ = false;
     }
+    // Waits for a running attempt, which still uses the camera, MQTT and the display.
+    stopAuthWorker();
 
     stopHeartbeat();
 
@@ -423,8 +434,9 @@ void Application::cleanup()
     }
 }
 
-// wiringPiISR2() takes the debounce period in MICROseconds: 50000 us = 50 ms.
-static constexpr unsigned int DEBOUNCE_PERIOD_US = 50000;
+// wiringPiISR2() takes the debounce period in MICROseconds: 10000 us = 10 ms.
+// Real pulses of the reflex sensor can be as short as 60 ms; repeated edges are handled by PresenceTrigger.
+static constexpr unsigned int DEBOUNCE_PERIOD_US = 10000;
 
 bool Application::initWiringPi()
 {
@@ -646,31 +658,139 @@ bool Application::initTelegram()
     return true;
 }
 
+// WiringPi interrupt thread: log, remember, wake the authentication thread. Never block here.
 void Application::onPresenceDetected(const WPIWfiStatus& wfiStatus)
 {
-    // Prevent concurrent authentication attempts
-    if (authenticationInProgress_.exchange(true, std::memory_order_acq_rel)) {
-        return; // Authentication already in progress
-    }
-
-    const auto now = std::chrono::steady_clock::now();
     if (wfiStatus.statusOK != 1) {
-        authenticationInProgress_.store(false, std::memory_order_release);
         return;
     }
-    if (!firstPresence_) {
-        // Compare full-resolution durations; truncating to whole seconds shortened the lockout.
-        if (now - lastPresenceTime_ < std::chrono::seconds(currentLockoutSec_)) {
-            authenticationInProgress_.store(false, std::memory_order_release);
+
+    PresenceTrigger::EdgeAction action;
+    {
+        std::lock_guard<std::mutex> lock(triggerMutex_);
+        action = trigger_.onEdge(PresenceTrigger::Clock::now());
+    }
+    triggerCv_.notify_one();
+
+    std::string message = std::string("Presence: ") + (wfiStatus.edge == INT_EDGE_RISING ? "rising" : "falling") + " edge, ";
+    switch (action) {
+        case PresenceTrigger::EdgeAction::Start:
+            message += "starting authentication";
+            break;
+        case PresenceTrigger::EdgeAction::QueuedDuringAuthentication:
+            message += "remembered (authentication running)";
+            break;
+        case PresenceTrigger::EdgeAction::QueuedDuringLockout:
+            message += "remembered (lockout active)";
+            break;
+        case PresenceTrigger::EdgeAction::IgnoredAfterSuccess:
+            message += "ignored (anti-bounce guard after success)";
+            break;
+    }
+    std::cout << message + "\n" << std::flush;
+}
+
+/**
+ * @brief Read the current sensor level.
+ * @return true while somebody is in front of the sensor; always false with "both" edges,
+ *         because the active level is unknown then.
+ */
+bool Application::sensorActive() const
+{
+    if (gpioSensorEdge_ == INT_EDGE_BOTH) {
+        return false;
+    }
+    return digitalRead(gpioSensorPin_) == (gpioSensorEdge_ == INT_EDGE_FALLING ? LOW : HIGH);
+}
+
+// PeriodicExecutor thread. A person who stays in front of the sensor causes no new edge, so the
+// level is checked instead. Must stay short: the attempt itself runs on the authentication thread.
+void Application::pollPresence()
+{
+    int retry = 0;
+    {
+        std::lock_guard<std::mutex> lock(triggerMutex_);
+        if (!trigger_.onPoll(PresenceTrigger::Clock::now(), sensorActive())) {
             return;
         }
+        retry = trigger_.autoRetries();
     }
+    triggerCv_.notify_one();
+    std::cout << "Presence: somebody is still there, automatic retry " + std::to_string(retry) + "/" +
+                     std::to_string(PresenceTrigger::kMaxAutoRetries) + "\n" << std::flush;
+}
 
-    firstPresence_ = false;
-    lastPresenceTime_ = now;
+void Application::authWorkerLoop()
+{
+    std::unique_lock<std::mutex> lock(triggerMutex_);
+    while (!authStop_) {
+        if (!trigger_.pending()) {
+            triggerCv_.wait(lock, [this]() { return authStop_ || trigger_.pending(); });
+            continue;
+        }
+        const auto readyAt = trigger_.readyAt();
+        if (PresenceTrigger::Clock::now() < readyAt) {
+            triggerCv_.wait_until(lock, readyAt, [this]() { return authStop_; });
+            continue;
+        }
+        if (!trigger_.begin(sensorActive())) {
+            std::cout << "Presence: remembered edge dropped, nobody is there any more" << std::endl;
+            continue;
+        }
+        const bool autoRetry = trigger_.isAutoRetry();
+        lock.unlock();
+
+        // Never let an exception escape the thread: std::terminate would stop the door controller.
+        try {
+            runAuthentication(autoRetry);
+        } catch (const std::exception& e) {
+            std::cerr << "Authentication attempt failed: " << e.what() << std::endl;
+            lastAttemptHasResult_ = false;
+            currentLockoutSec_ = waitTimeUntilReauth_;
+        } catch (...) {
+            std::cerr << "Authentication attempt failed: unknown exception" << std::endl;
+            lastAttemptHasResult_ = false;
+            currentLockoutSec_ = waitTimeUntilReauth_;
+        }
+        authCallStartedMs_.store(0, std::memory_order_release);
+        if (matrixDisplay_) {
+            matrixDisplay_->setAuthenticationActive(false);
+        }
+
+        auto outcome = PresenceTrigger::Outcome::Other;
+        if (lastAttemptHasResult_ && lastAttemptStatus_ == RealSenseID::AuthenticateStatus::Success) {
+            outcome = PresenceTrigger::Outcome::Success;
+        } else if (lastAttemptHasResult_ && isRetryableNoFaceStatus(lastAttemptStatus_)) {
+            outcome = PresenceTrigger::Outcome::NoUsableFace;
+        }
+
+        lock.lock();
+        if (trigger_.finish(PresenceTrigger::Clock::now(), outcome, std::chrono::seconds(currentLockoutSec_))) {
+            std::cout << "Presence: remembered edge discarded after success" << std::endl;
+        }
+    }
+}
+
+void Application::stopAuthWorker()
+{
+    presenceWatcher_.stop();
+    {
+        std::lock_guard<std::mutex> lock(triggerMutex_);
+        authStop_ = true;
+    }
+    triggerCv_.notify_all();
+    if (authThread_.joinable()) {
+        authThread_.join();
+    }
+}
+
+// Authentication thread only.
+void Application::runAuthentication(bool autoRetry)
+{
+    lastAttemptHasResult_ = false;
     if (!authenticator_) {
         std::cerr << "No authenticator available" << std::endl;
-        authenticationInProgress_.store(false, std::memory_order_release);
+        currentLockoutSec_ = waitTimeUntilReauth_;
         return;
     }
 
@@ -682,10 +802,6 @@ void Application::onPresenceDetected(const WPIWfiStatus& wfiStatus)
     RealSenseID::Status authCallStatus = RealSenseID::Status::Ok;
     for (int attempt = 0; attempt < kMaxAuthAttempts; ++attempt) {
         if (interruptRequested_.load(std::memory_order_acquire)) {
-            if (matrixDisplay_) {
-                matrixDisplay_->setAuthenticationActive(false);
-            }
-            authenticationInProgress_.store(false, std::memory_order_release);
             return;
         }
 
@@ -714,10 +830,6 @@ void Application::onPresenceDetected(const WPIWfiStatus& wfiStatus)
             constexpr int kSleepStepMs = 50;
             for (int slept = 0; slept < kAuthRetryDelayMs; slept += kSleepStepMs) {
                 if (interruptRequested_.load(std::memory_order_acquire)) {
-                    if (matrixDisplay_) {
-                        matrixDisplay_->setAuthenticationActive(false);
-                    }
-                    authenticationInProgress_.store(false, std::memory_order_release);
                     return;
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(std::min(kSleepStepMs, kAuthRetryDelayMs - slept)));
@@ -728,10 +840,6 @@ void Application::onPresenceDetected(const WPIWfiStatus& wfiStatus)
     }
 
     if (interruptRequested_.load(std::memory_order_acquire)) {
-        if (matrixDisplay_) {
-            matrixDisplay_->setAuthenticationActive(false);
-        }
-        authenticationInProgress_.store(false, std::memory_order_release);
         return;
     }
 
@@ -767,16 +875,12 @@ void Application::onPresenceDetected(const WPIWfiStatus& wfiStatus)
         currentLockoutSec_ = waitTimeUntilReauth_;
     }
 
-    lastPresenceTime_ = std::chrono::steady_clock::now();
-
-    if (sendSnapshot_ && useTelegram_) {
+    // One photo per person: automatic retries without a usable face would only repeat it.
+    const bool repeated = autoRetry && lastAttemptHasResult_ && isRetryableNoFaceStatus(lastAttemptStatus_);
+    if (sendSnapshot_ && useTelegram_ && !repeated) {
         // Offload the snapshot + Telegram upload so it never delays reauthentication.
         enqueueNotification([this]() { takeSnapshotAndSend(); });
     }
-    if (matrixDisplay_) {
-        matrixDisplay_->setAuthenticationActive(false);
-    }
-    authenticationInProgress_.store(false, std::memory_order_release);
 }
 
 void Application::recoverCamera()
@@ -1022,7 +1126,7 @@ void Application::publishHaHealth()
     const auto uptime = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::steady_clock::now() - startTime_).count();
     const int failures = consecutiveAuthCallFailures_.load(std::memory_order_relaxed);
-    // Uses an atomic flag instead of authenticator_ because the interrupt thread may reconnect (reset) it.
+    // Uses an atomic flag instead of authenticator_ because the authentication thread may reconnect (reset) it.
     const bool cameraOk = cameraConnected_.load(std::memory_order_acquire) && failures < AUTH_FAILURE_WARN_THRESHOLD;
     const std::string payload = std::string("{\"uptime_s\":") + std::to_string(uptime) +
         ",\"camera_ok\":" + (cameraOk ? "true" : "false") +
@@ -1241,7 +1345,7 @@ void Application::notificationWorkerLoop()
             task = std::move(notificationQueue_.front());
             notificationQueue_.pop_front();
         }
-        // Executed off the interrupt thread; blocking network/camera work is safe here.
+        // Executed off the authentication thread; blocking network/camera work is safe here.
         // Never let an exception escape the thread: that would call std::terminate and
         // stop the whole door controller (seen with DNS failures: boost::system::system_error).
         try {

@@ -1,4 +1,5 @@
 #include "config.hpp"
+#include "presence_trigger.hpp"
 #include "solar.hpp"
 
 #include <array>
@@ -186,12 +187,84 @@ max_spoofs = 2
     }
 }
 
+void testPresenceTrigger()
+{
+    using Trigger = PresenceTrigger;
+    using Action = Trigger::EdgeAction;
+    using Outcome = Trigger::Outcome;
+    using std::chrono::milliseconds;
+    using std::chrono::seconds;
+    const Trigger::TimePoint t0 = Trigger::Clock::now();
+
+    {
+        Trigger t;
+        check(!t.pending(), "trigger: idle without edge");
+        check(!t.onPoll(t0, true), "trigger: polling alone never starts an attempt");
+        check(t.onEdge(t0) == Action::Start && t.pending() && t.readyAt() <= t0, "trigger: first edge starts immediately");
+        // A short pulse is enough: the level may already be inactive again.
+        check(t.begin(false) && !t.pending() && !t.isAutoRetry(), "trigger: short pulse still starts the attempt");
+        check(!t.finish(t0, Outcome::Success, seconds(1)), "trigger: success without remembered edge");
+        check(t.onEdge(t0 + milliseconds(999)) == Action::IgnoredAfterSuccess && !t.pending(),
+              "trigger: edge right after success is ignored");
+        check(!t.onPoll(t0 + seconds(60), true), "trigger: no automatic retry after success");
+        check(t.onEdge(t0 + seconds(1)) == Action::Start, "trigger: new edge after the success guard starts");
+    }
+    {
+        Trigger t;
+        t.onEdge(t0);
+        t.begin(true);
+        check(t.onEdge(t0) == Action::QueuedDuringAuthentication, "trigger: edge during attempt is remembered");
+        check(t.finish(t0, Outcome::Success, seconds(1)) && !t.pending(),
+              "trigger: remembered edge is discarded after success (door opens once)");
+    }
+    {
+        Trigger t;
+        t.onEdge(t0);
+        t.begin(true);
+        t.finish(t0, Outcome::Other, seconds(5));
+        check(!t.onPoll(t0 + seconds(6), true), "trigger: no automatic retry after forbidden/spoof");
+        check(t.onEdge(t0 + seconds(2)) == Action::QueuedDuringLockout && t.pending() && t.readyAt() == t0 + seconds(5),
+              "trigger: edge during lockout waits for its end");
+        check(!t.begin(false) && !t.pending(), "trigger: remembered edge is dropped when nobody is there");
+        t.onEdge(t0 + seconds(3));
+        check(t.begin(true), "trigger: remembered edge starts when somebody is there");
+    }
+    {
+        Trigger t;
+        t.onEdge(t0);
+        t.begin(true);
+        t.finish(t0, Outcome::NoUsableFace, seconds(2));
+        check(!t.onPoll(t0 + milliseconds(1999), true), "trigger: no automatic retry during lockout");
+        Trigger::TimePoint now = t0 + seconds(2);
+        int retries = 0;
+        while (retries < 100 && t.onPoll(now, true)) {
+            ++retries;
+            check(!t.onPoll(now, true), "trigger: pending retry is not requested twice");
+            check(t.begin(true) && t.isAutoRetry(), "trigger: automatic retry starts");
+            t.finish(now, Outcome::NoUsableFace, seconds(2));
+            now += seconds(2);
+        }
+        check(retries == Trigger::kMaxAutoRetries, "trigger: automatic retries are limited", std::to_string(retries));
+        check(!t.onPoll(now + seconds(60), true), "trigger: exhausted retries stay off without a new edge");
+        check(t.onEdge(now) == Action::Start && t.begin(true) && !t.isAutoRetry(), "trigger: new edge starts again");
+        t.finish(now, Outcome::NoUsableFace, seconds(2));
+        check(t.onPoll(now + seconds(2), true) && t.begin(true), "trigger: new edge resets the retry limit");
+        t.onEdge(now + seconds(2));
+        t.finish(now + seconds(2), Outcome::NoUsableFace, seconds(2));
+        check(t.begin(true) && !t.isAutoRetry(), "trigger: edge remembered during an automatic retry counts as new person");
+        t.finish(now + seconds(3), Outcome::NoUsableFace, seconds(2));
+        check(!t.onPoll(now + seconds(5), false) && !t.onPoll(now + seconds(6), true),
+              "trigger: leaving the sensor ends automatic retries");
+    }
+}
+
 } // namespace
 
 int main()
 {
     testSolar();
     testConfig();
+    testPresenceTrigger();
     if (g_failures > 0) {
         std::cerr << g_failures << " test(s) FAILED" << std::endl;
         return 1;

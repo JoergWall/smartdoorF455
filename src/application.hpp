@@ -23,6 +23,8 @@
 
 #include "config.hpp"
 #include "matrix_display.hpp"
+#include "presence_trigger.hpp"
+#include "PeriodicExecutor.hpp"
 #include "RealSenseID/DiscoverDevices.h"
 #include "RealSenseID/FaceAuthenticator.h"
 #include <mosquitto.h>
@@ -102,6 +104,9 @@ public:
 
     /**
      * @brief React to a presence event from the sensor.
+     *
+     * Runs on the WiringPi interrupt thread: logs the edge, hands it to the authentication
+     * thread and returns immediately.
      * @param wfiStatus WiringPi status information for the event.
      */
     void onPresenceDetected(const WPIWfiStatus& wfiStatus);
@@ -123,6 +128,11 @@ public:
 
 private:
     bool initWiringPi();
+    bool sensorActive() const;
+    void pollPresence();
+    void authWorkerLoop();
+    void stopAuthWorker();
+    void runAuthentication(bool autoRetry);
     void recoverCamera();
     bool initCamera();
     bool initMosquitto();
@@ -176,12 +186,19 @@ private:
     mutable std::string lastAuthenticatedName_;
     std::chrono::steady_clock::time_point nameSetTime_ = std::chrono::steady_clock::now();
     static constexpr int NAME_DISPLAY_TIMEOUT_SEC = 5; // Display authenticated name for 5 seconds
-    bool firstPresence_{true};
-    std::chrono::steady_clock::time_point lastPresenceTime_ = std::chrono::steady_clock::now();
-    std::atomic<bool> authenticationInProgress_{false};
-    std::atomic<int> consecutiveAuthCallFailures_{0}; // written on the WiringPi interrupt thread, read by the heartbeat thread
+
+    // Authentication thread: runs every attempt, so the WiringPi interrupt thread stays free and
+    // no sensor edge is missed while an attempt or a lockout is active.
+    std::thread authThread_;
+    std::mutex triggerMutex_;
+    std::condition_variable triggerCv_;
+    PresenceTrigger trigger_;   // guarded by triggerMutex_
+    bool authStop_ = false;     // guarded by triggerMutex_
+    PeriodicExecutor presenceWatcher_; // polls the sensor level; never runs an attempt itself
+
+    std::atomic<int> consecutiveAuthCallFailures_{0}; // written on the authentication thread, read by the heartbeat thread
     static constexpr int AUTH_FAILURE_WARN_THRESHOLD = 3;
-    int cameraReconnectFailures_ = 0;                  // interrupt thread only
+    int cameraReconnectFailures_ = 0;                  // authentication thread only
     std::atomic<long long> authCallStartedMs_{0};      // steady-clock ms when Authenticate() started, 0 = idle
     std::atomic<bool> fatalExit_{false};               // set to exit with EXIT_FAILURE for a systemd restart
     bool wiringPiInitialized_ = false;                 // GPIO interrupt registered
@@ -222,7 +239,7 @@ private:
     int snapshotMaxFiles_ = 200;
     int snapshotRetentionDays_ = 0;
 
-    // Background worker that runs Telegram/snapshot I/O off the GPIO interrupt thread,
+    // Background worker that runs Telegram/snapshot I/O off the authentication thread,
     // so a slow or hanging network send never delays presence handling / reauthentication.
     std::thread notificationThread_;
     std::mutex notificationMutex_;
