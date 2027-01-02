@@ -18,7 +18,7 @@ namespace {
 constexpr int kAnimationTickMs = 20; // render tick while animations are enabled (GIF delays are >= 30 ms)
 constexpr int kIdleAnimationMs = 15000; // periodic idle GIF is shown for about 15 seconds (full tour GIF)
 constexpr auto kWeatherFrameTime = std::chrono::milliseconds(50); // about 15 to 20 frames per second
-constexpr auto kWeatherUpdateInterval = std::chrono::minutes(15); // the weather service has new values every 15 minutes
+constexpr auto kWeatherUpdateInterval = std::chrono::minutes(15); // Open-Meteo has new values every 15 minutes
 }
 
 namespace {
@@ -491,23 +491,20 @@ void MatrixDisplay::startWeather()
     if (!config_.getBool("weather.weatherforecast", false)) {
         return;
     }
-    const auto location = readWeatherLocation(config_);
-    if (!location) {
-        std::cerr << "Config warning: 'weather.weatherlocation' is missing or invalid, e.g. \"50.11, 8.68\"; "
-                  << "continuing without weather forecast" << std::endl;
+    std::string error;
+    auto source = readWeatherSource(config_, error);
+    if (!source) {
+        std::cerr << "Config warning: " << error << "; continuing without weather forecast" << std::endl;
         return;
     }
     if (!WeatherView::fits(matrix_->width(), matrix_->height())) {
         std::cerr << "Warning: the LED matrix is too small for the weather forecast" << std::endl;
         return;
     }
-    weather_ = std::make_unique<WeatherService>(*location, kWeatherUpdateInterval);
+    std::cout << "Weather: forecast from " << source->description << ", every " << kWeatherUpdateInterval.count() << " min" << std::endl;
+    weather_ = std::make_unique<WeatherService>(std::move(*source), kWeatherUpdateInterval);
     weatherView_ = std::make_unique<WeatherView>(font6x12_, font4x6_, readWeatherPageSeconds(config_));
     weatherStart_ = std::chrono::steady_clock::now();
-    std::ostringstream position; // own stream: std::cout may still have the number format of another message
-    position << std::fixed << std::setprecision(2) << location->latitude << ", longitude " << location->longitude;
-    std::cout << "Weather: forecast from open-meteo.com for latitude " << position.str() << ", every "
-              << kWeatherUpdateInterval.count() << " min" << std::endl;
     weather_->start();
 }
 

@@ -63,13 +63,17 @@ username_color = [255, 0, 255]
 bg_color = [0, 0, 0] # default: background black
 outline_color = [0, 0, 0] # default: no outline
 
-[weather] # optional: animated weather below the clock, data from https://open-meteo.com (free for non-commercial use, no account)
+[weather] # optional: animated weather below the clock
 weatherforecast = "off" # "on" or "off" (default)
-weatherlocation = "50.11° N, 8.68° E" # place of the forecast, here Frankfurt, Germany. Also possible:
+weatherservice = "open-meteo" # "open-meteo" (default): https://open-meteo.com, worldwide, free for non-commercial use, no account
+                     # "dwd": station forecast of the German weather service (Deutscher Wetterdienst), no account
+weatherlocation = "50.11° N, 8.68° E" # only for open-meteo: place of the forecast, here Frankfurt, Germany. Also possible:
                      # "50.11, 8.68" or [50.11, 8.68] (latitude, longitude; south and west are negative)
                      # "50° 06′ 39″ N, 8° 40′ 56″ E" (degrees, minutes, seconds)
                      # The position is rounded to two decimals (about 1 km) before it is sent.
-weatherpagetime = 6  # seconds until the display changes between current weather and forecast (default 6, at least 2)
+weatherstation = "10637" # only for dwd: station of the forecast, here Frankfurt Airport. First column of
+                     # https://www.dwd.de/DE/leistungen/met_verfahren_mosmix/mosmix_stationskatalog.cfg?view=nasPublication
+weatherpagetime = 6  # seconds until the next page: now, today, tomorrow (default 6, at least 2)
 
 [telegram] # optional: share event messages with telegram bot 
 use_telegram = false

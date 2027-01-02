@@ -2,13 +2,15 @@
 
 /**
  * @file weather.cpp
- * @brief Position parsing, Open-Meteo answer parsing and the download thread.
+ * @brief Parsing of the options and of the answers of both weather services, and the download thread.
  */
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <sstream>
 
@@ -18,12 +20,14 @@
 
 #include "config.hpp"
 
+namespace pt = boost::property_tree;
+
 namespace {
 constexpr auto kMaxReportAge = std::chrono::hours(3); // older weather is hidden instead of shown as current
 constexpr auto kFirstRetryDelay = std::chrono::seconds(30);
 constexpr long kConnectTimeoutS = 10;
 constexpr long kTimeoutS = 20;
-constexpr std::size_t kMaxAnswerBytes = 64 * 1024; // a normal answer has less than 1 KB
+constexpr std::size_t kMaxAnswerBytes = 64 * 1024; // Open-Meteo sends less than 1 KB, the DWD about 10 KB
 
 // Degrees with optional minutes and seconds.
 std::optional<double> toDegrees(const std::vector<double>& parts)
@@ -56,6 +60,33 @@ std::size_t appendAnswer(char* data, std::size_t size, std::size_t count, void* 
 int cancelWhenStopping(void* stopping, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
 {
     return static_cast<const std::atomic<bool>*>(stopping)->load() ? 1 : 0;
+}
+
+// The DWD sends whole numbers in tenths of the unit, and null or 32767 for a missing value.
+std::optional<double> dwdNumber(const pt::ptree& parent, const std::string& name, double scale = 0.1)
+{
+    const auto value = parent.get_optional<double>(name);
+    if (!value || !(std::abs(*value) < 32767.0)) {
+        return std::nullopt;
+    }
+    return *value * scale;
+}
+
+// One hour of a DWD forecast, as {"temperature": .., "icon": .., ..}. Series that are shorter than
+// "icon" leave out the first hours.
+pt::ptree dwdHour(const pt::ptree& forecast, long hour)
+{
+    const long hours = static_cast<long>(forecast.get_child("icon").size());
+    pt::ptree values;
+    for (const char* name : {"temperature", "precipitationTotal", "icon", "icon1h", "isDay"}) {
+        const auto series = forecast.get_child_optional(name);
+        const long count = series ? static_cast<long>(series->size()) : 0;
+        const long index = hour - std::max(0L, hours - count);
+        if (index >= 0 && index < count) {
+            values.add_child(name, std::next(series->begin(), index)->second);
+        }
+    }
+    return values;
 }
 } // namespace
 
@@ -210,9 +241,54 @@ WeatherKind weatherKindFromWmoCode(int code)
     }
 }
 
+// The API description does not explain the numbers. These are the meanings known from the app;
+// they were compared with the forecasts of Open-Meteo for 150 stations.
+WeatherKind weatherKindFromDwdIcon(int icon)
+{
+    switch (icon) {
+    case 1: // sun
+        return WeatherKind::Clear;
+    case 2: // sun, some clouds
+    case 3: // sun, cloudy
+        return WeatherKind::PartlyCloudy;
+    case 5: // fog
+    case 6: // fog, slippery
+        return WeatherKind::Fog;
+    case 7:  // light rain
+    case 8:  // rain
+    case 10: // light rain, slippery
+    case 12: // rain, some snow
+    case 18: // sun, light rain
+    case 20: // sun, rain, some snow
+        return WeatherKind::Rain;
+    case 9:  // heavy rain
+    case 11: // heavy rain, slippery
+    case 17: // hail
+    case 19: // sun, heavy rain
+    case 24: // sun, hail
+    case 25: // sun, heavy hail
+        return WeatherKind::HeavyRain;
+    case 13: // rain, more snow
+    case 14: // light snow
+    case 15: // snow
+    case 16: // heavy snow
+    case 21: // sun, rain, more snow
+    case 22: // sun, some snow
+    case 23: // sun, more snow
+        return WeatherKind::Snow;
+    case 26: // thunderstorm
+    case 27: // thunderstorm, rain
+    case 28: // thunderstorm, heavy rain
+    case 29: // thunderstorm, hail
+    case 30: // thunderstorm, heavy hail
+        return WeatherKind::Thunderstorm;
+    default:
+        return WeatherKind::Overcast; // 4 (clouds), 31 (wind) and unknown numbers
+    }
+}
+
 std::optional<WeatherReport> parseWeatherReport(const std::string& json, std::string& error)
 {
-    namespace pt = boost::property_tree;
     try {
         pt::ptree root;
         std::istringstream stream(json);
@@ -260,6 +336,56 @@ std::optional<WeatherReport> parseWeatherReport(const std::string& json, std::st
     }
 }
 
+std::optional<WeatherReport> parseDwdReport(const std::string& json, const std::string& station, std::time_t now, std::string& error)
+{
+    try {
+        pt::ptree root;
+        std::istringstream stream(json);
+        pt::read_json(stream, root);
+        const auto overview = root.get_child_optional(station);
+        if (!overview) {
+            error = "the DWD has no forecast for station '" + station + "'";
+            return std::nullopt;
+        }
+
+        // The closest hour, or the next one at stations that leave out the past hours.
+        const pt::ptree& forecast = overview->get_child("forecast1");
+        const double start = forecast.get<double>("start") / 1000.0; // given in milliseconds
+        const long closest = std::lround(std::clamp((static_cast<double>(now) - start) / 3600.0, -1.0, 1000.0));
+        pt::ptree hour = dwdHour(forecast, closest);
+        if (!dwdNumber(hour, "temperature")) {
+            hour = dwdHour(forecast, closest + 1);
+        }
+        const auto temperature = dwdNumber(hour, "temperature");
+        if (!temperature) {
+            error = "the DWD has no temperature for this hour";
+            return std::nullopt;
+        }
+
+        WeatherReport report;
+        report.temperature = *temperature;
+        report.precipitation = dwdNumber(hour, "precipitationTotal");
+        report.isDay = hour.get("isDay", true);
+        const auto hourlyIcon = dwdNumber(hour, "icon1h", 1.0);
+        const auto icon = hourlyIcon ? hourlyIcon : dwdNumber(hour, "icon", 1.0);
+        report.kind = weatherKindFromDwdIcon(static_cast<int>(icon.value_or(0.0)));
+
+        for (const auto& [key, day] : overview->get_child("days")) {
+            const auto dayIcon = dwdNumber(day, "icon", 1.0);
+            const auto high = dwdNumber(day, "temperatureMax");
+            const auto low = dwdNumber(day, "temperatureMin");
+            if (dayIcon && high && low) {
+                report.days.push_back({day.get<std::string>("dayDate"), weatherKindFromDwdIcon(static_cast<int>(*dayIcon)), *high, *low,
+                                       dwdNumber(day, "windSpeed"), std::nullopt, dwdNumber(day, "precipitation")});
+            }
+        }
+        return report;
+    } catch (const std::exception& e) {
+        error = std::string("unexpected answer: ") + e.what();
+        return std::nullopt;
+    }
+}
+
 std::string weatherRequestUrl(const GeoPoint& position)
 {
     std::ostringstream url;
@@ -273,8 +399,42 @@ std::string weatherRequestUrl(const GeoPoint& position)
     return url.str();
 }
 
-WeatherService::WeatherService(const GeoPoint& position, std::chrono::minutes updateInterval)
-    : url_(weatherRequestUrl(position)), updateInterval_(updateInterval)
+std::optional<WeatherSource> readWeatherSource(const Config& config, std::string& error)
+{
+    const std::string service = config.getString("weather.weatherservice", "open-meteo");
+    if (service == "open-meteo") {
+        const auto location = readWeatherLocation(config);
+        if (!location) {
+            error = "'weather.weatherlocation' is missing or invalid, e.g. \"50.11, 8.68\"";
+            return std::nullopt;
+        }
+        std::ostringstream description;
+        description << std::fixed << std::setprecision(2) << "open-meteo.com for latitude " << location->latitude << ", longitude "
+                    << location->longitude;
+        return WeatherSource{description.str(), weatherRequestUrl(*location), parseWeatherReport};
+    }
+    if (service == "dwd") {
+        const auto node = config.table()["weather"]["weatherstation"];
+        const auto number = node.value_exact<std::int64_t>(); // 10637 without quotes
+        const std::string station = number ? std::to_string(*number) : node.value_or(std::string());
+        const bool valid = !station.empty() && station.size() <= 10 &&
+                           std::all_of(station.begin(), station.end(), [](unsigned char c) { return std::isdigit(c) || (c >= 'A' && c <= 'Z'); });
+        if (!valid) {
+            error = "'weather.weatherstation' is missing or invalid, e.g. \"10637\" or \"G005\"";
+            return std::nullopt;
+        }
+        return WeatherSource{"the DWD for station " + station,
+                             "https://app-prod-ws.warnwetter.de/v30/stationOverviewExtended?stationIds=" + station,
+                             [station](const std::string& answer, std::string& reason) {
+                                 return parseDwdReport(answer, station, std::time(nullptr), reason);
+                             }};
+    }
+    error = "'weather.weatherservice' must be \"open-meteo\" or \"dwd\"";
+    return std::nullopt;
+}
+
+WeatherService::WeatherService(WeatherSource source, std::chrono::minutes updateInterval)
+    : source_(std::move(source)), updateInterval_(updateInterval)
 {
 }
 
@@ -363,7 +523,7 @@ bool WeatherService::update(std::string& error)
     }
     std::string answer;
     char curlError[CURL_ERROR_SIZE] = "";
-    curl_easy_setopt(curl.get(), CURLOPT_URL, url_.c_str());
+    curl_easy_setopt(curl.get(), CURLOPT_URL, source_.url.c_str());
     curl_easy_setopt(curl.get(), CURLOPT_USERAGENT, "smartdoorF455");
     curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L); // required in programs with several threads
     curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT, kConnectTimeoutS);
@@ -382,7 +542,7 @@ bool WeatherService::update(std::string& error)
     }
     long status = 0;
     curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &status);
-    auto report = parseWeatherReport(answer, error); // explains errors such as a wrong position, too
+    auto report = source_.parse(answer, error); // explains errors such as a wrong position, too
     if (status != 200 || !report) {
         error = "HTTP " + std::to_string(status) + (error.empty() ? "" : ", " + error);
         return false;

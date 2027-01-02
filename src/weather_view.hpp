@@ -25,7 +25,7 @@ public:
     /**
      * @param large Font for the temperature (6x12).
      * @param small Font for the label and the details (4x6).
-     * @param pageSeconds Time until the current weather and the forecast change places.
+     * @param pageSeconds Time until the next page is shown.
      */
     WeatherView(const rgb_matrix::Font& large, const rgb_matrix::Font& small, double pageSeconds);
 
@@ -33,11 +33,11 @@ public:
     static bool fits(int canvasWidth, int canvasHeight);
 
     /**
-     * @brief Draw the block. It alternates between the current weather and the forecast.
+     * @brief Draw the block. Its pages take turns: weather now, forecast for today and for tomorrow.
      * @param report Weather to show; without one, a waiting animation is drawn.
-     * @param now Local time; selects the day of the forecast (from 20:00 on, the next day).
+     * @param now Local time; selects the days of the forecast. A day without a forecast is skipped.
      * @param seconds Elapsed time that drives the animations.
-     * @param showLabel Draw "Current", "Today" or "Tomorrow". Off while a user name takes this line.
+     * @param showLabel Draw "Now", "Today" or "Tomorrow". Off while a user name takes this line.
      */
     void draw(rgb_matrix::Canvas& canvas, const std::optional<WeatherReport>& report, const std::tm& now,
               double seconds, bool showLabel) const;

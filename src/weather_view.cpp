@@ -10,11 +10,12 @@
 #include <cmath>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace {
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kFadeSeconds = 0.4;
-constexpr int kTomorrowFromHour = 20; // the forecast for today is of little use in the evening
+constexpr double kDefaultWind = 10.0; // km/h, moves the clouds when the wind is not known
 constexpr int kW = WeatherView::kWidth;
 constexpr int kH = WeatherView::kSceneHeight;
 
@@ -418,6 +419,28 @@ const DailyForecast* findDay(const WeatherReport& report, std::tm day, int offse
     }
     return nullptr;
 }
+
+std::string millimeters(double value)
+{
+    const long tenths = std::lround(value * 10.0);
+    if (tenths == 0 || tenths >= 100) {
+        return wholeNumber(value) + "mm";
+    }
+    return std::to_string(tenths / 10) + "." + std::to_string(tenths % 10) + "mm";
+}
+
+// A value of the last line, with its icon.
+struct Detail
+{
+    bool precipitation; // otherwise wind
+    std::string text;
+};
+
+struct Page
+{
+    const char* label;
+    const DailyForecast* forecast; // nullptr: current weather
+};
 } // namespace
 
 WeatherView::WeatherView(const rgb_matrix::Font& large, const rgb_matrix::Font& small, double pageSeconds)
@@ -542,26 +565,39 @@ void WeatherView::draw(rgb_matrix::Canvas& canvas, const std::optional<WeatherRe
         return;
     }
 
-    const bool tomorrow = now.tm_hour >= kTomorrowFromHour;
-    const DailyForecast* forecast = findDay(*report, now, tomorrow ? 1 : 0);
-    const double pagePosition = wrap(seconds, 2.0 * pageSeconds_);
-    const bool forecastPage = forecast != nullptr && pagePosition >= pageSeconds_;
-    const double inPage = wrap(pagePosition, pageSeconds_);
-    const double fade = forecast == nullptr ? 1.0 : clamp01(std::min(inPage, pageSeconds_ - inPage) / kFadeSeconds);
+    std::vector<Page> pages{{"Now", nullptr}};
+    if (const DailyForecast* today = findDay(*report, now, 0)) {
+        pages.push_back({"Today", today});
+    }
+    if (const DailyForecast* tomorrow = findDay(*report, now, 1)) {
+        pages.push_back({"Tomorrow", tomorrow});
+    }
+    const double position = wrap(seconds, pageSeconds_ * static_cast<double>(pages.size()));
+    const std::size_t index = std::min(static_cast<std::size_t>(position / pageSeconds_), pages.size() - 1);
+    const double inPage = position - pageSeconds_ * static_cast<double>(index);
+    const double fade = pages.size() == 1 ? 1.0 : clamp01(std::min(inPage, pageSeconds_ - inPage) / kFadeSeconds);
+    const DailyForecast* forecast = pages[index].forecast;
 
-    double wind = report->windSpeed;
-    bool showPrecipitation = false;
-    if (!forecastPage) {
-        drawLabel("Current", fade);
-        drawScene(canvas, left, top, report->kind, report->isDay, wind, seconds, fade);
+    const std::optional<double> wind = forecast == nullptr ? report->windSpeed : forecast->windMax;
+    const std::optional<double> precipitation = forecast == nullptr ? report->precipitation : forecast->precipitation;
+    const double sceneWind = wind.value_or(kDefaultWind);
+    std::vector<Detail> details; // shown in turn
+    if (forecast != nullptr && forecast->precipitationProbability) {
+        details.push_back({true, std::to_string(*forecast->precipitationProbability) + "%"});
+    } else if (precipitation) {
+        details.push_back({true, millimeters(*precipitation)});
+    }
+    if (wind) {
+        details.push_back({false, wholeNumber(*wind) + "km/h"});
+    }
+    drawLabel(pages[index].label, fade);
+    if (forecast == nullptr) {
+        drawScene(canvas, left, top, report->kind, report->isDay, sceneWind, seconds, fade);
         const Rgb color = temperatureColor(report->temperature);
         const std::string degrees = wholeNumber(report->temperature);
         drawCentered(canvas, large_, left, temperatureLine, {{degrees, color}, {kDegree, color}, {"C", color}}, fade);
     } else {
-        wind = forecast->windMax;
-        showPrecipitation = forecast->precipitationProbability.has_value() && inPage < pageSeconds_ / 2.0;
-        drawLabel(tomorrow ? "Tomorrow" : "Today", fade);
-        drawScene(canvas, left, top, forecast->kind, true, wind, seconds, fade);
+        drawScene(canvas, left, top, forecast->kind, true, sceneWind, seconds, fade);
         const std::string high = wholeNumber(forecast->temperatureMax);
         const std::string low = wholeNumber(forecast->temperatureMin);
         const Rgb highColor = temperatureColor(forecast->temperatureMax);
@@ -572,18 +608,22 @@ void WeatherView::draw(rgb_matrix::Canvas& canvas, const std::optional<WeatherRe
             drawCentered(canvas, small_, left, temperatureLine - 1, {{high, highColor}, {"/", labelColor}, {low, lowColor}}, fade);
     }
 
-    const std::string detail = showPrecipitation ? std::to_string(*forecast->precipitationProbability) + "%" : wholeNumber(wind) + "km/h";
-    const int width = kIconWidth + textWidth(small_, detail) - 1;
+    if (details.empty()) {
+        return;
+    }
+    const auto turn = static_cast<std::size_t>(inPage / pageSeconds_ * static_cast<double>(details.size()));
+    const Detail& detail = details[std::min(turn, details.size() - 1)];
+    const int width = kIconWidth + textWidth(small_, detail.text) - 1;
     int x = left + (kWidth - width) / 2;
     if (width <= kWidth) {
-        if (showPrecipitation) {
+        if (detail.precipitation) {
             drawDropIcon(canvas, x + 1, detailLine - 6, seconds, fade);
         } else {
-            drawWindIcon(canvas, x, detailLine - 6, wind, seconds, fade);
+            drawWindIcon(canvas, x, detailLine - 6, sceneWind, seconds, fade);
         }
         x += kIconWidth;
     } else {
         x += kIconWidth / 2; // three digits: no space for the icon
     }
-    rgb_matrix::DrawText(&canvas, small_, x, detailLine - 1, toColor({120, 230, 255}, fade), nullptr, detail.c_str(), 0);
+    rgb_matrix::DrawText(&canvas, small_, x, detailLine - 1, toColor({120, 230, 255}, fade), nullptr, detail.text.c_str(), 0);
 }

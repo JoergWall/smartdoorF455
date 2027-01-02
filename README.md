@@ -266,7 +266,7 @@ Every key has a safe default; the example file documents each one inline. The ma
 - **`[mosquitto]`** — `use_mosquitto`, `host`, `port`, `keepalive`, `client_id`, `topic_door` (where the `open` command is published), `topic_control`, and optionally `username`/`password`.
 - **`[camera]`** — `camera_rotation`, `security_level`, `algo_flow`, `dump_mode`, `matcher_confidence_level`, `frontal_face_policy`, `max_spoofs`, `gpio_auth_toggling`. These map directly onto the RealSense ID device config.
 - **`[matrix_options]`** — `hardware_mapping` (`"adafruit-hat"` for the bonnet, `""` for discrete wiring), `brightness`, `limit_refresh_hz` (saves a lot of CPU load), `pixel_mapper_config`, the various `*_color` triples and an optional `font_dir`. `animated_gif`, `animated_gif_frequency` (minutes) and the GIF file names control the animations; `latitude`/`longitude` decide between day and night.
-- **`[weather]`** — `weatherforecast` (`"on"` or `"off"`), `weatherlocation` and `weatherpagetime` (seconds per page); see [Weather forecast](#weather-forecast).
+- **`[weather]`** — `weatherforecast` (`"on"` or `"off"`), `weatherservice` (`"open-meteo"` or `"dwd"`), `weatherlocation`, `weatherstation` and `weatherpagetime` (seconds per page); see [Weather forecast](#weather-forecast).
 - **`[telegram]`** — `use_telegram`, `bot_token`, `chat_id`, `send_snapshot`.
 - **`[snapshots]`** — `max_snapshots` and `retention_days` limit the stored photos.
 - **`[home_assistant]`** — `enabled`, `discovery_prefix`, `base_topic`, `device_name`, `heartbeat_interval_s`; see [Home Assistant](#-home-assistant).
@@ -322,7 +322,9 @@ outline_color = [0, 0, 0]        # outline (default none)
 
 [weather] # optional: animated weather below the clock
 weatherforecast = "on"
-weatherlocation = "50.11° N, 8.68° E" # or "50° 06′ 39″ N, 8° 40′ 56″ E"
+weatherservice = "open-meteo"    # or "dwd"
+weatherlocation = "50.11° N, 8.68° E" # for open-meteo; or "50° 06′ 39″ N, 8° 40′ 56″ E"
+weatherstation = "10637"         # for dwd
 weatherpagetime = 6              # seconds per page
 
 [telegram] # optional: forward event messages to a Telegram bot
@@ -349,16 +351,26 @@ base_topic = "smartdoorF455"
 
 ### Weather forecast
 
-With `weatherforecast = "on"`, the LED matrix shows animated weather below the time and date while idle. Two pages alternate every 6 seconds; `weatherpagetime` changes this time (2 to 3600 seconds):
+With `weatherforecast = "on"`, the LED matrix shows animated weather below the time and date while idle. Three pages take turns, 6 seconds each; `weatherpagetime` changes this time (2 to 3600 seconds):
 
 | Page | Shows |
 |------|-------|
-| Current | weather right now, temperature and wind speed |
-| Today (from 20:00 on: Tomorrow) | weather of the day, highest/lowest temperature, then chance of rain and strongest wind in turn |
+| Now | weather right now, temperature and wind speed |
+| Today | weather of the day, highest/lowest temperature, then chance of rain and strongest wind in turn |
+| Tomorrow | the same for the next day |
 
 There are animations for sun, moon and stars, clouds, overcast sky, fog, drizzle, rain, heavy rain, snow and thunderstorms. Stronger wind moves the clouds faster and makes the rain fall at an angle. A recognized name takes the line above the animation for a few seconds; the GIF animations are shown as before.
 
-Set the place with `weatherlocation`, either in decimal degrees or in degrees, minutes and seconds. The forecast comes from [Open-Meteo](https://open-meteo.com) and is updated every 15 minutes. The service is free for non-commercial use and needs no account; your position is rounded to about 1 km before it is sent. Without a connection, the last forecast stays for up to 3 hours; after that, three moving dots and "Loading" are shown until the service answers again. Recognizing faces and opening the door never wait for the weather.
+`weatherservice` selects where the forecast comes from. Both services are free and need no account:
+
+| `weatherservice` | Place | Notes |
+|------------------|-------|-------|
+| `"open-meteo"` (default) | `weatherlocation`, in decimal degrees or in degrees, minutes and seconds | [Open-Meteo](https://open-meteo.com), worldwide, for non-commercial use. Your position is rounded to about 1 km before it is sent. |
+| `"dwd"` | `weatherstation`, the identifier of a station | Station forecast of the German weather service, from the [API of its app](https://dwd.api.bund.dev). Look up a station near you in the first column of the [station list](https://www.dwd.de/DE/leistungen/met_verfahren_mosmix/mosmix_stationskatalog.cfg?view=nasPublication) (`LAT` and `LON` are degrees and minutes there). Not every station in the list has a forecast; if yours has none, the log says so. |
+
+The DWD sends the amount of rain (in mm) instead of its chance, and no current wind. "Now" therefore shows its forecast for the current hour with the rain of that hour. Its API is not officially documented and may change.
+
+The forecast is updated every 15 minutes. Without a connection, the last forecast stays for up to 3 hours; after that, three moving dots and "Loading" are shown until the service answers again. Recognizing faces and opening the door never wait for the weather.
 
 ## 📚 Documentation
 
@@ -692,6 +704,7 @@ A quick demonstration of the functionality:
 - [tgbot-cpp](https://github.com/reo7sp/tgbot-cpp) — Telegram Bot API
 - [PeriodicExecutor](https://github.com/joergwall/PeriodicExecutor) — periodic task execution
 - [Open-Meteo](https://open-meteo.com) — weather data ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/))
+- [Deutscher Wetterdienst](https://www.dwd.de) — weather data with `weatherservice = "dwd"` ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/))
 
 ## ✍️ Author
 

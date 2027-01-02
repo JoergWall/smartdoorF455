@@ -269,7 +269,7 @@ Jeder Schlüssel hat einen sicheren Standardwert; die Beispieldatei dokumentiert
 - **`[mosquitto]`** – `use_mosquitto`, `host`, `port`, `keepalive`, `client_id`, `topic_door` (wohin der Befehl `open` veröffentlicht wird), `topic_control` und optional `username`/`password`.
 - **`[camera]`** – `camera_rotation`, `security_level`, `algo_flow`, `dump_mode`, `matcher_confidence_level`, `frontal_face_policy`, `max_spoofs`, `gpio_auth_toggling`. Diese werden direkt auf die RealSense-ID-Gerätekonfiguration abgebildet.
 - **`[matrix_options]`** – `hardware_mapping` (`"adafruit-hat"` für das Bonnet, `""` für diskrete Verkabelung), `brightness`, `limit_refresh_hz` (spart viel CPU-Last), `pixel_mapper_config`, die verschiedenen `*_color`-Tripel sowie ein optionales `font_dir`. `animated_gif`, `animated_gif_frequency` (Minuten) und die GIF-Dateinamen steuern die Animationen; `latitude`/`longitude` entscheiden zwischen Tag und Nacht.
-- **`[weather]`** – `weatherforecast` (`"on"` oder `"off"`), `weatherlocation` und `weatherpagetime` (Sekunden pro Seite); siehe [Wettervorhersage](#wettervorhersage).
+- **`[weather]`** – `weatherforecast` (`"on"` oder `"off"`), `weatherservice` (`"open-meteo"` oder `"dwd"`), `weatherlocation`, `weatherstation` und `weatherpagetime` (Sekunden pro Seite); siehe [Wettervorhersage](#wettervorhersage).
 - **`[telegram]`** – `use_telegram`, `bot_token`, `chat_id`, `send_snapshot`.
 - **`[snapshots]`** – `max_snapshots` und `retention_days` begrenzen die gespeicherten Fotos.
 - **`[home_assistant]`** – `enabled`, `discovery_prefix`, `base_topic`, `device_name`, `heartbeat_interval_s`; siehe [Home Assistant](#-home-assistant).
@@ -325,7 +325,9 @@ outline_color = [0, 0, 0]        # Umriss (Standard keiner)
 
 [weather] # optional: animiertes Wetter unter der Uhr
 weatherforecast = "on"
-weatherlocation = "50.11° N, 8.68° E" # oder "50° 06′ 39″ N, 8° 40′ 56″ E"
+weatherservice = "open-meteo"    # oder "dwd"
+weatherlocation = "50.11° N, 8.68° E" # für open-meteo; oder "50° 06′ 39″ N, 8° 40′ 56″ E"
+weatherstation = "10637"         # für dwd
 weatherpagetime = 6              # Sekunden pro Seite
 
 [telegram] # optional: Ereignismeldungen an einen Telegram-Bot weiterleiten
@@ -352,16 +354,26 @@ base_topic = "smartdoorF455"
 
 ### Wettervorhersage
 
-Mit `weatherforecast = "on"` zeigt die LED-Matrix im Ruhezustand unter Uhrzeit und Datum ein animiertes Wetter. Zwei Seiten wechseln sich alle 6 Sekunden ab; mit `weatherpagetime` ändern Sie diese Zeit (2 bis 3600 Sekunden):
+Mit `weatherforecast = "on"` zeigt die LED-Matrix im Ruhezustand unter Uhrzeit und Datum ein animiertes Wetter. Drei Seiten wechseln sich ab, jede steht 6 Sekunden; mit `weatherpagetime` ändern Sie diese Zeit (2 bis 3600 Sekunden):
 
 | Seite | Inhalt |
 |-------|--------|
-| Current (aktuell) | Wetter in diesem Moment, Temperatur und Windgeschwindigkeit |
-| Today (heute; ab 20 Uhr Tomorrow, also morgen) | Wetter des Tages, höchste/tiefste Temperatur, dann nacheinander Regenwahrscheinlichkeit und stärkster Wind |
+| Now (jetzt) | Wetter in diesem Moment, Temperatur und Windgeschwindigkeit |
+| Today (heute) | Wetter des Tages, höchste/tiefste Temperatur, dann nacheinander Regenwahrscheinlichkeit und stärkster Wind |
+| Tomorrow (morgen) | dasselbe für den nächsten Tag |
 
 Animationen gibt es für Sonne, Mond und Sterne, Wolken, bedeckten Himmel, Nebel, Nieselregen, Regen, Starkregen, Schnee und Gewitter. Bei stärkerem Wind ziehen die Wolken schneller und der Regen fällt schräg. Ein erkannter Name steht für einige Sekunden in der Zeile über der Animation; die GIF-Animationen erscheinen wie bisher.
 
-Den Ort geben Sie mit `weatherlocation` an, entweder in Dezimalgrad oder in Grad, Minuten und Sekunden. Die Vorhersage kommt von [Open-Meteo](https://open-meteo.com) und wird alle 15 Minuten aktualisiert. Der Dienst ist für nicht kommerzielle Nutzung kostenlos und braucht kein Konto; Ihre Position wird vor dem Senden auf etwa 1 km gerundet. Ohne Verbindung bleibt die letzte Vorhersage bis zu 3 Stunden stehen; danach erscheinen drei bewegte Punkte und „Loading“, bis der Dienst wieder antwortet. Gesichtserkennung und Türöffnung warten nie auf das Wetter.
+Mit `weatherservice` wählen Sie, woher die Vorhersage kommt. Beide Dienste sind kostenlos und brauchen kein Konto:
+
+| `weatherservice` | Ort | Hinweise |
+|------------------|-----|----------|
+| `"open-meteo"` (Standard) | `weatherlocation`, in Dezimalgrad oder in Grad, Minuten und Sekunden | [Open-Meteo](https://open-meteo.com), weltweit, für nicht kommerzielle Nutzung. Ihre Position wird vor dem Senden auf etwa 1 km gerundet. |
+| `"dwd"` | `weatherstation`, die Kennung einer Station | Stationsvorhersage des Deutschen Wetterdienstes über die [Schnittstelle seiner App](https://dwd.api.bund.dev). Eine Station in Ihrer Nähe finden Sie in der ersten Spalte der [Stationsliste](https://www.dwd.de/DE/leistungen/met_verfahren_mosmix/mosmix_stationskatalog.cfg?view=nasPublication) (`LAT` und `LON` stehen dort in Grad und Minuten). Nicht jede Station der Liste hat eine Vorhersage; fehlt sie, steht das im Protokoll. |
+
+Der DWD liefert die Regenmenge (in mm) statt der Regenwahrscheinlichkeit und keinen aktuellen Wind. „Now“ zeigt deshalb seine Vorhersage für die laufende Stunde mit dem Regen dieser Stunde. Die Schnittstelle ist nicht offiziell dokumentiert und kann sich ändern.
+
+Die Vorhersage wird alle 15 Minuten aktualisiert. Ohne Verbindung bleibt die letzte Vorhersage bis zu 3 Stunden stehen; danach erscheinen drei bewegte Punkte und „Loading“, bis der Dienst wieder antwortet. Gesichtserkennung und Türöffnung warten nie auf das Wetter.
 
 ## 📚 Dokumentation
 
@@ -695,6 +707,7 @@ Eine kurze Demonstration der Funktionsweise:
 - [tgbot-cpp](https://github.com/reo7sp/tgbot-cpp) – Telegram-Bot-API
 - [PeriodicExecutor](https://github.com/joergwall/PeriodicExecutor) – Ausführung periodischer Aufgaben
 - [Open-Meteo](https://open-meteo.com) – Wetterdaten ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/deed.de))
+- [Deutscher Wetterdienst](https://www.dwd.de) – Wetterdaten mit `weatherservice = "dwd"` ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/deed.de))
 
 ## ✍️ Autor
 

@@ -361,6 +361,88 @@ void testWeatherReport()
           "weather: WMO codes");
 }
 
+// Midnight, January 2, 2027 in Germany. "icon1h" leaves out the first two hours; null and 32767 are missing values.
+constexpr std::time_t kDwdStart = 1798844400;
+const char* const kDwdAnswer = R"({"10637":{"forecast1":{"stationId":"10637","start":1798844400000,"timeStep":3600000,
+    "temperature":[32767,54,-17,20,30],"windSpeed":null,"precipitationTotal":[2,0,12,32767],"isDay":[false,false,true,false],
+    "icon":[8,4,7,1],"icon1h":[18,14]},"forecast2":{},
+    "days":[{"dayDate":"2027-01-02","temperatureMin":23,"temperatureMax":49,"precipitation":9,"windSpeed":204,"icon":18},
+            {"dayDate":"2027-01-03","temperatureMin":-6,"temperatureMax":18,"precipitation":32767,"windSpeed":null,"icon":22},
+            {"dayDate":"2027-01-04","temperatureMin":null,"temperatureMax":18,"precipitation":0,"windSpeed":10,"icon":1}]}})";
+
+void testDwdReport()
+{
+    const auto near = [](const std::optional<double>& value, double expected) { return value && std::abs(*value - expected) < 1e-9; };
+    std::string error;
+    const auto at = [&](double hours) { return parseDwdReport(kDwdAnswer, "10637", kDwdStart + static_cast<std::time_t>(hours * 3600), error); };
+
+    const auto report = at(2.2);
+    check(report.has_value(), "dwd: answer is parsed", error);
+    if (report) {
+        check(near(report->temperature, -1.7) && near(report->precipitation, 1.2) && report->isDay && !report->windSpeed &&
+                  report->kind == WeatherKind::Rain,
+              "dwd: values of the hour");
+        check(report->days.size() == 2, "dwd: days without temperature are left out", std::to_string(report->days.size()));
+        check(report->days[0].date == "2027-01-02" && near(report->days[0].temperatureMax, 4.9) && near(report->days[0].temperatureMin, 2.3) &&
+                  near(report->days[0].windMax, 20.4) && near(report->days[0].precipitation, 0.9) &&
+                  !report->days[0].precipitationProbability && report->days[0].kind == WeatherKind::Rain,
+              "dwd: daily values");
+        check(near(report->days[1].temperatureMin, -0.6) && !report->days[1].windMax && !report->days[1].precipitation &&
+                  report->days[1].kind == WeatherKind::Snow,
+              "dwd: missing daily values");
+    }
+    const auto shorter = at(1.0);
+    check(shorter && near(shorter->temperature, 5.4) && shorter->kind == WeatherKind::Overcast && !shorter->isDay, "dwd: hour without icon1h");
+    const auto later = at(3.4);
+    check(later && near(later->temperature, 2.0) && later->kind == WeatherKind::Snow && !later->precipitation, "dwd: closest hour");
+    const auto first = at(0.0);
+    check(first && near(first->temperature, 5.4), "dwd: next hour if the current one is missing");
+    check(!at(10.0) && !error.empty() && !at(-10.0), "dwd: no temperature for an hour outside of the forecast");
+
+    for (const char* text : {"", "<html>", "{}", "[]", R"({"10637":{}})", R"({"10637":null})", R"({"10637":{"forecast1":{"start":1,"icon":[]},"days":[]}})"}) {
+        std::string problem;
+        check(!parseDwdReport(text, "10637", kDwdStart, problem) && !problem.empty(), std::string("dwd: rejects '") + text + "'");
+    }
+    std::string strange = kDwdAnswer;
+    strange.replace(strange.find("1798844400000"), 13, "-9e300");
+    check(!parseDwdReport(strange, "10637", kDwdStart, error), "dwd: rejects an impossible start time");
+    check(!parseDwdReport(kDwdAnswer, "10738", kDwdStart, error) && error.find("10738") != std::string::npos, "dwd: unknown station", error);
+
+    const std::vector<std::pair<int, WeatherKind>> icons = {
+        {1, WeatherKind::Clear}, {2, WeatherKind::PartlyCloudy}, {3, WeatherKind::PartlyCloudy}, {4, WeatherKind::Overcast},
+        {5, WeatherKind::Fog}, {8, WeatherKind::Rain}, {9, WeatherKind::HeavyRain}, {12, WeatherKind::Rain}, {15, WeatherKind::Snow},
+        {23, WeatherKind::Snow}, {26, WeatherKind::Thunderstorm}, {30, WeatherKind::Thunderstorm}, {31, WeatherKind::Overcast}, {99, WeatherKind::Overcast}};
+    for (const auto& [icon, kind] : icons) {
+        check(weatherKindFromDwdIcon(icon) == kind, "dwd: icon " + std::to_string(icon));
+    }
+}
+
+void testWeatherSource()
+{
+    std::string error;
+    const auto url = [&](const std::string& content) {
+        Config config;
+        error.clear();
+        const auto source = loadWeatherSection(config, content) ? readWeatherSource(config, error) : std::nullopt;
+        return source ? source->url : std::string();
+    };
+    const std::string openMeteo = weatherRequestUrl({50.11, 8.68});
+    check(url("weatherlocation = \"50.11, 8.68\"") == openMeteo, "weather source: Open-Meteo is the default");
+    check(url("weatherservice = \"open-meteo\"\nweatherlocation = \"50.11, 8.68\"\nweatherstation = \"10637\"") == openMeteo, "weather source: Open-Meteo");
+    check(url("weatherservice = \"open-meteo\"\nweatherstation = \"10637\"").empty() && error.find("weatherlocation") != std::string::npos,
+          "weather source: Open-Meteo needs a location", error);
+    const std::string dwd = "https://app-prod-ws.warnwetter.de/v30/stationOverviewExtended?stationIds=";
+    check(url("weatherservice = \"dwd\"\nweatherstation = \"G005\"") == dwd + "G005", "weather source: DWD");
+    check(url("weatherservice = \"dwd\"\nweatherstation = 10637") == dwd + "10637", "weather source: station as a number");
+    for (const char* station : {"", "weatherstation = \"\"", "weatherstation = \"1&x=2\"", "weatherstation = \"10637,10738\"", "weatherstation = -5",
+                                "weatherstation = \"12345678901\"", "weatherstation = [10637]", "weatherstation = \"g005\""}) {
+        check(url(std::string("weatherservice = \"dwd\"\n") + station).empty() && error.find("weatherstation") != std::string::npos,
+              std::string("weather source: rejects station '") + station + "'", error);
+    }
+    check(url("weatherservice = \"other\"\nweatherlocation = \"50.11, 8.68\"").empty() && error.find("weatherservice") != std::string::npos,
+          "weather source: unknown service", error);
+}
+
 // Canvas in memory that notices drawing outside of the allowed area.
 class TestCanvas : public rgb_matrix::Canvas
 {
@@ -434,6 +516,7 @@ void testWeatherView()
             report.temperature = -12.4;
             report.windSpeed = kind * 15.0;
             report.days.push_back({"2027-01-02", report.kind, -10.0, -15.0, 120.0, 100});
+            report.days.push_back({"2027-01-03", report.kind, 38.0, 24.0, 7.0, 5});
             for (const bool portrait : {true, false}) {
                 TestCanvas canvas(portrait ? 32 : 64, portrait ? 64 : 32);
                 std::vector<uint8_t> previous;
@@ -441,7 +524,7 @@ void testWeatherView()
                 int pause = 0;
                 bool clockFree = true;
                 const int frames = portrait ? 200 : 40;
-                const double frameTime = portrait ? 0.1 : 0.5; // 20 s, both pages
+                const double frameTime = portrait ? 0.1 : 0.5; // 20 s, all pages
                 for (int frame = 0; frame < frames; ++frame) {
                     canvas.Clear();
                     view.draw(canvas, report, noon, 1.0e6 + frame * frameTime, true);
@@ -457,26 +540,52 @@ void testWeatherView()
         }
     }
 
-    // The forecast page shows the day that matters: today, and the next day in the evening.
-    WeatherReport report;
-    report.days.push_back({"2026-12-31", WeatherKind::Clear, 20.0, 10.0, 5.0, std::nullopt});
-    report.days.push_back({"2027-01-01", WeatherKind::Snow, -5.0, -9.0, 5.0, std::nullopt});
-    const auto frameAt = [&](int month, int dayOfMonth, int hour, double seconds) {
+    // Pages: now (0 to 6 s), today (6 to 12 s), tomorrow (12 to 18 s). Days without a forecast are skipped.
+    const DailyForecast newYearsEve{"2026-12-31", WeatherKind::Clear, 20.0, 10.0, 5.0, std::nullopt};
+    const DailyForecast newYear{"2027-01-01", WeatherKind::Snow, -5.0, -9.0, 5.0, std::nullopt};
+    const auto frameAt = [&](const std::vector<DailyForecast>& days, int dayOfDecember, int hour, double seconds) {
+        WeatherReport report;
+        report.days = days;
         std::tm time{};
-        time.tm_year = month == 11 ? 126 : 127;
-        time.tm_mon = month;
-        time.tm_mday = dayOfMonth;
+        time.tm_year = 126;
+        time.tm_mon = 11;
+        time.tm_mday = dayOfDecember;
         time.tm_hour = hour;
         TestCanvas canvas(32, 64);
         view.draw(canvas, report, time, seconds, false);
         return canvas.pixels;
     };
-    check(frameAt(11, 31, 19, 8.0) != frameAt(11, 31, 20, 8.0), "weather view: next day from 20:00 on");
-    check(frameAt(11, 31, 20, 8.0) == frameAt(0, 1, 8, 8.0), "weather view: next day across the turn of the year");
-    check(frameAt(0, 1, 21, 8.0) == frameAt(0, 2, 8, 8.0), "weather view: only the current weather without a matching day");
+    const std::vector<DailyForecast> both{newYearsEve, newYear};
+    for (const int hour : {0, 12, 20, 23}) {
+        const std::string at = " at " + std::to_string(hour) + ":00";
+        // With one forecast there are two pages, so 32 s is the forecast page, and the last of three pages.
+        check(frameAt(both, 31, hour, 2.0) == frameAt({}, 31, hour, 2.0), "weather view: first page is the current weather" + at);
+        check(frameAt(both, 31, hour, 8.0) == frameAt({newYearsEve}, 31, hour, 8.0), "weather view: second page is today" + at);
+        check(frameAt(both, 31, hour, 32.0) == frameAt({newYear}, 31, hour, 32.0), "weather view: third page is tomorrow, across the turn of the year" + at);
+        check(frameAt({newYear}, 31, hour, 32.0) != frameAt({newYearsEve}, 31, hour, 32.0), "weather view: today and tomorrow differ" + at);
+    }
+    check(frameAt(both, 30, 12, 8.0) == frameAt({newYearsEve}, 31, 12, 8.0), "weather view: no page for today without its forecast");
+    check(frameAt(both, 29, 12, 8.0) == frameAt({}, 31, 12, 8.0), "weather view: only the current weather without a matching day");
 
-    // The label tells the page. Measure when it changes for the first time.
-    report.days[0].date = "2027-01-02";
+    // The DWD sends the amount of rain instead of its probability, and no current wind. Wide values must fit, too.
+    for (const double amount : {0.0, 0.94, 9.96, 148.2}) {
+        WeatherReport dwd;
+        dwd.precipitation = amount;
+        dwd.days.push_back({"2027-01-02", WeatherKind::Rain, 4.9, 2.3, 20.4, std::nullopt, amount});
+        dwd.days.push_back({"2027-01-03", WeatherKind::Snow, 1.8, -0.6, std::nullopt, std::nullopt, std::nullopt});
+        const auto detailLine = [&](double seconds) {
+            TestCanvas canvas(32, 64);
+            view.draw(canvas, dwd, noon, seconds, true);
+            check(canvas.outside == 0, "weather view: " + std::to_string(amount) + " mm stays in its area");
+            return !canvas.empty(0, 58, 32, 64);
+        };
+        check(detailLine(3.0) && detailLine(7.5) && detailLine(10.5) && !detailLine(15.0), "weather view: details with " + std::to_string(amount) + " mm");
+    }
+
+    // The label tells the page. Measure when it changes.
+    WeatherReport report;
+    report.days.push_back({"2027-01-02", WeatherKind::Clear, 20.0, 10.0, 5.0, std::nullopt});
+    report.days.push_back({"2027-01-03", WeatherKind::Snow, -5.0, -9.0, 5.0, std::nullopt});
     for (const double pageSeconds : {6.0, 2.0, 15.0}) {
         const WeatherView timed(large, small, pageSeconds);
         const auto label = [&](double seconds) {
@@ -488,9 +597,13 @@ void testWeatherView()
             }
             return lit;
         };
-        const auto current = label(pageSeconds * 0.5);
-        check(current == label(pageSeconds - 0.3) && current != label(pageSeconds + 0.3) &&
-                  label(pageSeconds + 0.3) == label(2.0 * pageSeconds - 0.3) && current == label(2.0 * pageSeconds + 0.3),
+        bool steady = true;
+        std::vector<std::vector<bool>> labels;
+        for (int page = 0; page < 4; ++page) {
+            labels.push_back(label(pageSeconds * page + 0.3));
+            steady = steady && labels.back() == label(pageSeconds * (page + 1) - 0.3);
+        }
+        check(steady && labels[0] != labels[1] && labels[1] != labels[2] && labels[2] != labels[0] && labels[3] == labels[0],
               "weather view: page changes after " + std::to_string(static_cast<int>(pageSeconds)) + " s");
     }
 
@@ -511,6 +624,8 @@ int main()
     testPresenceTrigger();
     testGeoPoint();
     testWeatherReport();
+    testDwdReport();
+    testWeatherSource();
     testWeatherPageTime();
     testWeatherView();
     if (g_failures > 0) {
