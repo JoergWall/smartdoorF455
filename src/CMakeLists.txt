@@ -143,7 +143,10 @@ include(ExternalProject)
 
 # Define variables for rpi-rgb-led-matrix source and binary directories
 set(RPI_RGB_LED_MATRIX_REPO "https://github.com/hzeller/rpi-rgb-led-matrix.git")
-set(RPI_RGB_LED_MATRIX_TAG "master")
+set(RPI_RGB_LED_MATRIX_TAG "5bc51c38522523927aa09264ca21fe67c809b9f3") # master, December 2026
+# Steady LED brightness when the CPU clock changes (Pi 4); see the text in the patch.
+# When changing the tag, check whether the patch is still needed.
+set(RPI_RGB_LED_MATRIX_PATCH "${CMAKE_SOURCE_DIR}/patches/rpi-rgb-led-matrix-pi4-generic-timer.patch")
 set(RPI_RGB_LED_MATRIX_SOURCE_DIR "${CMAKE_BINARY_DIR}/external/rpi-rgb-led-matrix-src")
 set(RPI_RGB_LED_MATRIX_BINARY_DIR "${CMAKE_BINARY_DIR}/external/rpi-rgb-led-matrix-build")
 
@@ -158,6 +161,12 @@ ExternalProject_Add(rpi_rgbmatrix_ep
     BINARY_DIR  ${RPI_RGB_LED_MATRIX_BINARY_DIR}
     # Disable steps not needed
     UPDATE_COMMAND ""
+    # Runs again when the tag or the patch changes. The checkout also brings an existing build
+    # directory to the pinned version, which CMake does not do with an empty UPDATE_COMMAND.
+    PATCH_COMMAND git fetch --quiet origin ${RPI_RGB_LED_MATRIX_TAG}
+          COMMAND git checkout --quiet --force ${RPI_RGB_LED_MATRIX_TAG}
+          COMMAND make -C lib clean
+          COMMAND git apply "${RPI_RGB_LED_MATRIX_PATCH}"
     CONFIGURE_COMMAND ""            # upstream project uses Makefile
     INSTALL_COMMAND ""              # leave install empty; we will link directly against produced lib
     # Build using its Makefile
@@ -167,6 +176,7 @@ ExternalProject_Add(rpi_rgbmatrix_ep
       "${RPI_RGB_LED_MATRIX_SOURCE_DIR}/lib/librgbmatrix.a"
       "${RPI_RGB_LED_MATRIX_SOURCE_DIR}/lib/librgbmatrix.so"
 )
+ExternalProject_Add_StepDependencies(rpi_rgbmatrix_ep patch "${RPI_RGB_LED_MATRIX_PATCH}")
 
 # --- IMPORTED Library Target for linking ---
 

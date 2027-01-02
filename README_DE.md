@@ -547,9 +547,11 @@ console=serial0,115200 console=tty1 root=PARTUUID=e0d8ecc0-02 rootfstype=ext4 fs
 
 Dies wird nach einem Neustart wirksam und hilft, ein Flackern der LED-Matrix zu vermeiden. Das Startskript bindet den Prozess beim Start mit `taskset` an den isolierten Kern (mit `--no-taskset` deaktivierbar). Für den Systemdienst entfernen Sie in der systemd-Unit das `#` vor `CPUAffinity=3`.
 
-### Fester CPU-Takt (kein LED-Flackern)
+### CPU-Takt und LED-Flackern
 
-Die LED-Bibliothek misst sehr kurze Leuchtpulse mit einer Zählschleife. Ändert sich der CPU-Takt, werden die Pulse länger oder kürzer und die Helligkeit flackert. Raspberry Pi OS ändert den Takt standardmäßig mehrmals pro Sekunde. Mit festem Takt ist das Bild ruhig; auf einem Raspberry Pi 4 genügen 900 MHz (getestet mit `limit_refresh_hz = 100`; 150 Hz sind bei diesem Takt grenzwertig).
+Ohne Root-Rechte misst die LED-Bibliothek sehr kurze Leuchtpulse mit einer Zählschleife. Ändert sich der CPU-Takt, was unter Raspberry Pi OS mehrmals pro Sekunde geschieht, werden die Pulse länger oder kürzer und die Helligkeit flackert. Auf einem Raspberry Pi 4 mit 64-Bit-System ist das gelöst: Beim Bauen wird [ein Patch](patches/rpi-rgb-led-matrix-pi4-generic-timer.patch) eingespielt, mit dem die Bibliothek einen vom Takt unabhängigen Zähler nutzt. Deshalb ist die Version der Bibliothek in `src/CMakeLists.txt` festgeschrieben.
+
+Ein fester Takt ist dort also nicht mehr nötig. Er hilft auf einem Raspberry Pi 3 oder mit 32-Bit-System, für die der Patch nicht gilt, und ein niedriger Takt spart etwas Strom. Auf einem Raspberry Pi 4 genügen 900 MHz (getestet mit `limit_refresh_hz = 100`; 150 Hz sind bei diesem Takt grenzwertig).
 
 900 MHz dauerhaft einstellen (Werte in kHz, gilt ab jedem Systemstart):
 
@@ -575,7 +577,7 @@ echo 1800000 | sudo tee /sys/devices/system/cpu/cpufreq/policy0/scaling_{max,min
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/smartdoorF455-cpufreq.conf
 ```
 
-Setzen Sie Minimum und Maximum immer auf denselben Wert, sonst wechselt der Takt wieder und die LEDs flackern. Der Dienst läuft beim Umstellen weiter. Bei niedrigerem Takt wirken dunkle Farben etwas heller.
+Setzen Sie ohne den Patch Minimum und Maximum immer auf denselben Wert, sonst wechselt der Takt wieder und die LEDs flackern. Der Dienst läuft beim Umstellen weiter.
 
 ## ♻️ Status der Intel RealSense ID F455
 

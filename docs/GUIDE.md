@@ -235,6 +235,7 @@ smartdoorF455/
 ├── bin/            run scripts, config.toml(.example), and the built binary
 ├── fonts/          BDF fonts for the LED matrix (copied here at build time)
 ├── gif/            animations for the LED matrix
+├── patches/        fix for the LED library, applied during the build
 ├── tests/          unit tests
 ├── systemd/        unit file of the system service
 ├── install.sh      installs the program as a system service
@@ -361,7 +362,7 @@ Options: `--config PATH`, `--logdir PATH`, `--no-taskset`.
 |---------|--------------------|
 | "No RealSenseID devices found" | Camera not detected on USB; re-seat, check `lsusb`, check permissions on the serial device. |
 | Matrix stays blank, log says "failed to load matrix fonts" | Fonts not found; ensure [`fonts/`](../fonts) exists (rebuild regenerates it) or set `matrix_options.font_dir`. |
-| Colors or brightness flicker | Set a [fixed CPU clock](../README.md#fixed-cpu-clock-no-led-flicker); that section also shows how to change the clock temporarily. Run as the system service, or with `cap_sys_nice` (the start script sets it). |
+| Colors or brightness flicker | On a Raspberry Pi 4 (64-bit), rebuild with the current source; it contains a [patch against flicker](../README.md#cpu-clock-and-led-flicker). On other models set a fixed CPU clock as described there. Run as the system service, or with `cap_sys_nice` (the start script sets it). |
 | Door never opens on success | Check `[mosquitto]` broker reachability and that `topic_door` drives your relay. |
 | Telegram messages missing | Verify `bot_token`/`chat_id`; the bot must be a member of the target chat. |
 | Can't re-authenticate immediately | Look for `Presence:` lines in the log: they show for every sensor signal whether it started an attempt, was remembered or was ignored. No line means the sensor did not fire. |

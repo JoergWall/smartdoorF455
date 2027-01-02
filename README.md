@@ -544,9 +544,11 @@ console=serial0,115200 console=tty1 root=PARTUUID=e0d8ecc0-02 rootfstype=ext4 fs
 
 This takes effect after a reboot and helps prevent LED-matrix flicker. The launcher script pins the process to the isolated CPU using `taskset` when starting (disable with `--no-taskset`). For the system service, uncomment `CPUAffinity=3` in the systemd unit.
 
-### Fixed CPU clock (no LED flicker)
+### CPU clock and LED flicker
 
-The LED library times very short light pulses with a counting loop. When the CPU clock changes, the pulses get longer or shorter and the brightness flickers. By default, Raspberry Pi OS changes the clock several times per second. With a fixed clock the image is steady; 900 MHz is enough on a Raspberry Pi 4 (tested with `limit_refresh_hz = 100`; 150 Hz is close to the limit at this clock).
+Without root, the LED library times very short light pulses with a counting loop. When the CPU clock changes, which Raspberry Pi OS does several times per second, the pulses get longer or shorter and the brightness flickers. On a Raspberry Pi 4 with a 64-bit OS this is solved: the build applies [a patch](patches/rpi-rgb-led-matrix-pi4-generic-timer.patch) that makes the library use a timer that does not depend on the clock. The library version is pinned in `src/CMakeLists.txt` for this reason.
+
+A fixed clock is therefore optional there. It helps on a Raspberry Pi 3 or with a 32-bit OS, which the patch does not cover, and a low clock saves some power. 900 MHz is enough on a Raspberry Pi 4 (tested with `limit_refresh_hz = 100`; 150 Hz is close to the limit at this clock).
 
 Set 900 MHz permanently (values in kHz, applied at every boot):
 
@@ -572,7 +574,7 @@ echo 1800000 | sudo tee /sys/devices/system/cpu/cpufreq/policy0/scaling_{max,min
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/smartdoorF455-cpufreq.conf
 ```
 
-Always set minimum and maximum to the same value; otherwise the clock changes again and the LEDs flicker. The service keeps running while you change the clock. At a lower clock, dark colors look a little brighter.
+Without the patch, always set minimum and maximum to the same value; otherwise the clock changes again and the LEDs flicker. The service keeps running while you change the clock.
 
 ## ♻️ Intel RealSense ID F455 Status
 
