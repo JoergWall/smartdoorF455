@@ -144,6 +144,12 @@ after a failed authentication, and every `animated_gif_frequency` minutes an idl
 animation, chosen by an offline sunrise/sunset calculation. A sensor signal
 aborts an idle animation.
 
+With `weatherforecast = "on"` the weather is drawn below the clock.
+`WeatherService` downloads it from Open-Meteo every 15 minutes on its own thread
+and keeps the last report; `WeatherView` computes each frame (about 15 per second)
+from the elapsed time, without image files. A report older than 3 hours is not
+shown any more.
+
 The name is provided through a thread-safe callback into the `Application`, which
 auto-expires it after `NAME_DISPLAY_TIMEOUT_SEC` (5 s).
 
@@ -182,6 +188,8 @@ codebase split by responsibility:
 | [`config.hpp`](../src/config.hpp) / [`config.cpp`](../src/config.cpp) | `Config` — typed access to TOML values (`getBool/getInt/getLong/getString/getColor`) and translation of the `[camera]` section into a RealSense ID `DeviceConfig`. |
 | [`matrix_display.hpp`](../src/matrix_display.hpp) / [`matrix_display.cpp`](../src/matrix_display.cpp) | `MatrixDisplay` — LED panel setup, font resolution, and the clock/name render loop, with a safe headless fallback. |
 | [`gif_animation.hpp`](../src/gif_animation.hpp) / [`gif_animation.cpp`](../src/gif_animation.cpp) | Loads GIF files for the LED panel. |
+| [`weather.hpp`](../src/weather.hpp) / [`weather.cpp`](../src/weather.cpp) | `WeatherService` — download thread for the forecast; parsing of the location and of the Open-Meteo answer. |
+| [`weather_view.hpp`](../src/weather_view.hpp) / [`weather_view.cpp`](../src/weather_view.cpp) | `WeatherView` — animated weather scenes and the layout of the weather block. |
 | [`solar.hpp`](../src/solar.hpp) / [`solar.cpp`](../src/solar.cpp) | Sunrise/sunset calculation for the day and night animations. |
 
 ### 2.1 Key types
@@ -208,7 +216,8 @@ codebase split by responsibility:
 | WiringPi interrupt | `wiringPiISR2` | logs each sensor edge and wakes the authentication thread |
 | authentication | `Application` | `Authenticate` → result fan-out, cooldown |
 | presence watcher | `PeriodicExecutor` | every 100 ms: is somebody still there after a no-face result? |
-| matrix render | `MatrixDisplay` | draws the clock/name and animations |
+| matrix render | `MatrixDisplay` | draws the clock/name, weather and animations |
+| weather | `WeatherService` | downloads the forecast; only with `weatherforecast = "on"` |
 | notification worker | `Application` | snapshot capture + all Telegram sends |
 | heartbeat | `Application` | Home Assistant health message |
 
@@ -296,6 +305,9 @@ Sections (all keys have safe defaults; see the example file for inline docs):
   `limit_refresh_hz`, `pixel_mapper_config`, the various `*_color` triples,
   `update_interval_ms`, the `animated_gif*`/`animgif_*` keys, `latitude`/`longitude`,
   and an optional `font_dir` (leave unset to auto-locate the fonts).
+- **`[weather]`** — `weatherforecast` (`"on"`/`"off"`), `weatherlocation`
+  (decimal degrees or degrees, minutes, seconds) and `weatherpagetime` (seconds
+  until current weather and forecast change places, default 6).
 - **`[mosquitto]`** — `use_mosquitto`, `host`, `port`, `keepalive`,
   `username`, `password`, `topic_door` (where the `open` command is published) and
   `topic_control`.
@@ -363,6 +375,8 @@ Options: `--config PATH`, `--logdir PATH`, `--no-taskset`.
 | "No RealSenseID devices found" | Camera not detected on USB; re-seat, check `lsusb`, check permissions on the serial device. |
 | Matrix stays blank, log says "failed to load matrix fonts" | Fonts not found; ensure [`fonts/`](../fonts) exists (rebuild regenerates it) or set `matrix_options.font_dir`. |
 | Colors or brightness flicker | On a Raspberry Pi 4 (64-bit), rebuild with the current source; it contains a [patch against flicker](../README.md#cpu-clock-and-led-flicker). On other models set a fixed CPU clock as described there. Run as the system service, or with `cap_sys_nice` (the start script sets it). |
+| "Loading" instead of the weather | No forecast received yet. The log line `weather forecast not available` names the reason; the program tries again by itself. |
+| Weather does not appear at all | `weatherforecast` is not `"on"`, or the log reports an invalid `weather.weatherlocation`. |
 | Door never opens on success | Check `[mosquitto]` broker reachability and that `topic_door` drives your relay. |
 | Telegram messages missing | Verify `bot_token`/`chat_id`; the bot must be a member of the target chat. |
 | Can't re-authenticate immediately | Look for `Presence:` lines in the log: they show for every sensor signal whether it started an attempt, was remembered or was ignored. No line means the sensor did not fire. |

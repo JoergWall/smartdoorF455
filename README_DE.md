@@ -110,7 +110,7 @@ Da die Kamera selbst keinen Präsenzmelder besitzt, wird sie über eine Infrarot
 
 Die Kamera projiziert nun unsichtbare Infrarotpunkte mit 850 nm Wellenlänge auf das Gesicht, erfasst sie mit zwei seitlich integrierten Full-HD-Kameras und bildet daraus eine dreidimensionale Punktwolke, die sie per KI-Inferenz mit den gespeicherten Gesichtsprofilen abgleicht. Die Authentifizierung dauert **weniger als eine Sekunde**; das Ergebnis – im positiven Fall der Name der erkannten Person – wird per USB an den Raspberry Pi übertragen. Da wir nur eine Kamera nutzen, werden die Profile lokal auf ihr gespeichert. (Für mehrere Zugänge bietet die Kamera zudem einen Servermodus, in dem die Profile auf einem zentralen Server liegen und von mehreren Kameras genutzt werden können.)
 
-Bei Erfolg wird der erkannte Name für einige Sekunden auf der LED-Matrix angezeigt und die Tür per MQTT-Befehl über WLAN geöffnet. Im Ruhezustand zeigt die Matrix die Uhrzeit, den Wochentag und das aktuelle Datum sowie alle paar Minuten eine GIF-Animation (eine für den Tag, eine für die Nacht).
+Bei Erfolg wird der erkannte Name für einige Sekunden auf der LED-Matrix angezeigt und die Tür per MQTT-Befehl über WLAN geöffnet. Im Ruhezustand zeigt die Matrix die Uhrzeit, den Wochentag und das aktuelle Datum sowie alle paar Minuten eine GIF-Animation (eine für den Tag, eine für die Nacht). Auf Wunsch zeigt sie zusätzlich das [Wetter](#wettervorhersage).
 
 Die Lichtschranke hat immer Vorrang: Ein Signal während einer Animation bricht diese ab und startet sofort die Authentifizierung. Findet die Kamera kein brauchbares Gesicht, bleiben Sie einfach stehen und schauen Sie in die Kamera – bis zu fünf weitere Versuche starten automatisch. Nach einer Ablehnung gibt es keine automatische Wiederholung, und nach einem Erfolg wird die Tür nur einmal geöffnet.
 
@@ -269,6 +269,7 @@ Jeder Schlüssel hat einen sicheren Standardwert; die Beispieldatei dokumentiert
 - **`[mosquitto]`** – `use_mosquitto`, `host`, `port`, `keepalive`, `client_id`, `topic_door` (wohin der Befehl `open` veröffentlicht wird), `topic_control` und optional `username`/`password`.
 - **`[camera]`** – `camera_rotation`, `security_level`, `algo_flow`, `dump_mode`, `matcher_confidence_level`, `frontal_face_policy`, `max_spoofs`, `gpio_auth_toggling`. Diese werden direkt auf die RealSense-ID-Gerätekonfiguration abgebildet.
 - **`[matrix_options]`** – `hardware_mapping` (`"adafruit-hat"` für das Bonnet, `""` für diskrete Verkabelung), `brightness`, `limit_refresh_hz` (spart viel CPU-Last), `pixel_mapper_config`, die verschiedenen `*_color`-Tripel sowie ein optionales `font_dir`. `animated_gif`, `animated_gif_frequency` (Minuten) und die GIF-Dateinamen steuern die Animationen; `latitude`/`longitude` entscheiden zwischen Tag und Nacht.
+- **`[weather]`** – `weatherforecast` (`"on"` oder `"off"`), `weatherlocation` und `weatherpagetime` (Sekunden pro Seite); siehe [Wettervorhersage](#wettervorhersage).
 - **`[telegram]`** – `use_telegram`, `bot_token`, `chat_id`, `send_snapshot`.
 - **`[snapshots]`** – `max_snapshots` und `retention_days` begrenzen die gespeicherten Fotos.
 - **`[home_assistant]`** – `enabled`, `discovery_prefix`, `base_topic`, `device_name`, `heartbeat_interval_s`; siehe [Home Assistant](#-home-assistant).
@@ -322,6 +323,11 @@ username_color = [255, 0, 255]
 bg_color = [0, 0, 0]             # Hintergrund (Standard Schwarz)
 outline_color = [0, 0, 0]        # Umriss (Standard keiner)
 
+[weather] # optional: animiertes Wetter unter der Uhr
+weatherforecast = "on"
+weatherlocation = "50.11° N, 8.68° E" # oder "50° 06′ 39″ N, 8° 40′ 56″ E"
+weatherpagetime = 6              # Sekunden pro Seite
+
 [telegram] # optional: Ereignismeldungen an einen Telegram-Bot weiterleiten
 use_telegram = false
 # bot_token = "[enter your telegram bot_token here]"
@@ -343,6 +349,19 @@ base_topic = "smartdoorF455"
 > Der installierte Dienst liest stattdessen `/etc/smartdoorF455/config.toml`; starten Sie ihn nach einer Änderung neu.
 >
 > `bin/config.toml` kann Geheimnisse (Telegram-Bot-Token, MQTT-Passwort) enthalten und ist von Git ausgeschlossen. Halten Sie nur `bin/config.toml.example` unter Versionskontrolle.
+
+### Wettervorhersage
+
+Mit `weatherforecast = "on"` zeigt die LED-Matrix im Ruhezustand unter Uhrzeit und Datum ein animiertes Wetter. Zwei Seiten wechseln sich alle 6 Sekunden ab; mit `weatherpagetime` ändern Sie diese Zeit (2 bis 3600 Sekunden):
+
+| Seite | Inhalt |
+|-------|--------|
+| Current (aktuell) | Wetter in diesem Moment, Temperatur und Windgeschwindigkeit |
+| Today (heute; ab 20 Uhr Tomorrow, also morgen) | Wetter des Tages, höchste/tiefste Temperatur, dann nacheinander Regenwahrscheinlichkeit und stärkster Wind |
+
+Animationen gibt es für Sonne, Mond und Sterne, Wolken, bedeckten Himmel, Nebel, Nieselregen, Regen, Starkregen, Schnee und Gewitter. Bei stärkerem Wind ziehen die Wolken schneller und der Regen fällt schräg. Ein erkannter Name steht für einige Sekunden in der Zeile über der Animation; die GIF-Animationen erscheinen wie bisher.
+
+Den Ort geben Sie mit `weatherlocation` an, entweder in Dezimalgrad oder in Grad, Minuten und Sekunden. Die Vorhersage kommt von [Open-Meteo](https://open-meteo.com) und wird alle 15 Minuten aktualisiert. Der Dienst ist für nicht kommerzielle Nutzung kostenlos und braucht kein Konto; Ihre Position wird vor dem Senden auf etwa 1 km gerundet. Ohne Verbindung bleibt die letzte Vorhersage bis zu 3 Stunden stehen; danach erscheinen drei bewegte Punkte und „Loading“, bis der Dienst wieder antwortet. Gesichtserkennung und Türöffnung warten nie auf das Wetter.
 
 ## 📚 Dokumentation
 
@@ -675,6 +694,7 @@ Eine kurze Demonstration der Funktionsweise:
 - [toml++](https://github.com/marzer/tomlplusplus) – Parsen der TOML-Konfiguration
 - [tgbot-cpp](https://github.com/reo7sp/tgbot-cpp) – Telegram-Bot-API
 - [PeriodicExecutor](https://github.com/joergwall/PeriodicExecutor) – Ausführung periodischer Aufgaben
+- [Open-Meteo](https://open-meteo.com) – Wetterdaten ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/deed.de))
 
 ## ✍️ Autor
 

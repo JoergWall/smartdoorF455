@@ -107,7 +107,7 @@ Because the camera has no presence detector of its own, it is triggered by an in
 
 The camera projects invisible 850 nm infrared dots onto the face, records them with two integrated full-HD cameras, and builds a three-dimensional point cloud that it compares against the stored face profiles via AI inference. Authentication takes **less than a second**; the result — in the positive case, the name of the recognized person — is transferred to the Raspberry Pi over USB. Since we use a single camera, profiles are stored locally on it. (For multiple entrances, the camera also offers a server mode where profiles live on a central server and can be shared by several cameras.)
 
-On success, the recognized name is shown on the LED matrix for a few seconds and the door is opened via an MQTT command over Wi-Fi. When idle, the matrix displays the time, the day of the week and the current date, and every few minutes a GIF animation (one for the day, one for the night).
+On success, the recognized name is shown on the LED matrix for a few seconds and the door is opened via an MQTT command over Wi-Fi. When idle, the matrix displays the time, the day of the week and the current date, and every few minutes a GIF animation (one for the day, one for the night). Optionally, it also shows the [weather](#weather-forecast).
 
 The light barrier always has priority: a signal during an animation stops the animation and starts the authentication immediately. If the camera does not find a usable face, just stay there and look into the camera — up to five further attempts start automatically. After a rejection there is no automatic retry, and after a success the door is opened only once.
 
@@ -266,6 +266,7 @@ Every key has a safe default; the example file documents each one inline. The ma
 - **`[mosquitto]`** — `use_mosquitto`, `host`, `port`, `keepalive`, `client_id`, `topic_door` (where the `open` command is published), `topic_control`, and optionally `username`/`password`.
 - **`[camera]`** — `camera_rotation`, `security_level`, `algo_flow`, `dump_mode`, `matcher_confidence_level`, `frontal_face_policy`, `max_spoofs`, `gpio_auth_toggling`. These map directly onto the RealSense ID device config.
 - **`[matrix_options]`** — `hardware_mapping` (`"adafruit-hat"` for the bonnet, `""` for discrete wiring), `brightness`, `limit_refresh_hz` (saves a lot of CPU load), `pixel_mapper_config`, the various `*_color` triples and an optional `font_dir`. `animated_gif`, `animated_gif_frequency` (minutes) and the GIF file names control the animations; `latitude`/`longitude` decide between day and night.
+- **`[weather]`** — `weatherforecast` (`"on"` or `"off"`), `weatherlocation` and `weatherpagetime` (seconds per page); see [Weather forecast](#weather-forecast).
 - **`[telegram]`** — `use_telegram`, `bot_token`, `chat_id`, `send_snapshot`.
 - **`[snapshots]`** — `max_snapshots` and `retention_days` limit the stored photos.
 - **`[home_assistant]`** — `enabled`, `discovery_prefix`, `base_topic`, `device_name`, `heartbeat_interval_s`; see [Home Assistant](#-home-assistant).
@@ -319,6 +320,11 @@ username_color = [255, 0, 255]
 bg_color = [0, 0, 0]             # background (default black)
 outline_color = [0, 0, 0]        # outline (default none)
 
+[weather] # optional: animated weather below the clock
+weatherforecast = "on"
+weatherlocation = "50.11° N, 8.68° E" # or "50° 06′ 39″ N, 8° 40′ 56″ E"
+weatherpagetime = 6              # seconds per page
+
 [telegram] # optional: forward event messages to a Telegram bot
 use_telegram = false
 # bot_token = "[enter your telegram bot_token here]"
@@ -340,6 +346,19 @@ base_topic = "smartdoorF455"
 > The installed service reads `/etc/smartdoorF455/config.toml` instead; restart it after a change.
 >
 > `bin/config.toml` may contain secrets (Telegram bot token, MQTT password) and is git-ignored. Keep only `bin/config.toml.example` under version control.
+
+### Weather forecast
+
+With `weatherforecast = "on"`, the LED matrix shows animated weather below the time and date while idle. Two pages alternate every 6 seconds; `weatherpagetime` changes this time (2 to 3600 seconds):
+
+| Page | Shows |
+|------|-------|
+| Current | weather right now, temperature and wind speed |
+| Today (from 20:00 on: Tomorrow) | weather of the day, highest/lowest temperature, then chance of rain and strongest wind in turn |
+
+There are animations for sun, moon and stars, clouds, overcast sky, fog, drizzle, rain, heavy rain, snow and thunderstorms. Stronger wind moves the clouds faster and makes the rain fall at an angle. A recognized name takes the line above the animation for a few seconds; the GIF animations are shown as before.
+
+Set the place with `weatherlocation`, either in decimal degrees or in degrees, minutes and seconds. The forecast comes from [Open-Meteo](https://open-meteo.com) and is updated every 15 minutes. The service is free for non-commercial use and needs no account; your position is rounded to about 1 km before it is sent. Without a connection, the last forecast stays for up to 3 hours; after that, three moving dots and "Loading" are shown until the service answers again. Recognizing faces and opening the door never wait for the weather.
 
 ## 📚 Documentation
 
@@ -672,6 +691,7 @@ A quick demonstration of the functionality:
 - [toml++](https://github.com/marzer/tomlplusplus) — TOML configuration parsing
 - [tgbot-cpp](https://github.com/reo7sp/tgbot-cpp) — Telegram Bot API
 - [PeriodicExecutor](https://github.com/joergwall/PeriodicExecutor) — periodic task execution
+- [Open-Meteo](https://open-meteo.com) — weather data ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/))
 
 ## ✍️ Author
 

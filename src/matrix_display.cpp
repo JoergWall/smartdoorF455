@@ -17,6 +17,8 @@
 namespace {
 constexpr int kAnimationTickMs = 20; // render tick while animations are enabled (GIF delays are >= 30 ms)
 constexpr int kIdleAnimationMs = 15000; // periodic idle GIF is shown for about 15 seconds (full tour GIF)
+constexpr auto kWeatherFrameTime = std::chrono::milliseconds(50); // about 15 to 20 frames per second
+constexpr auto kWeatherUpdateInterval = std::chrono::minutes(15); // the weather service has new values every 15 minutes
 }
 
 namespace {
@@ -439,12 +441,11 @@ void MatrixDisplay::render()
         }
     }
 
-    renderClock();
+    renderClock(std::chrono::steady_clock::now());
 }
 
-void MatrixDisplay::renderClock()
+void MatrixDisplay::renderClock(std::chrono::steady_clock::time_point steadyNow)
 {
-
     auto now = std::chrono::system_clock::now();
     std::time_t in_time_t = std::chrono::system_clock::to_time_t(now);
     std::tm timeinfo;
@@ -456,10 +457,12 @@ void MatrixDisplay::renderClock()
 
     // The clock only shows HH:MM, so the frame content changes once per minute
     // (a minute change also covers day/date rollover) or when the shown user
-    // name changes. Skip the redraw and swap otherwise.
+    // name changes. Skip the redraw and swap otherwise, unless the weather animation
+    // needs its next frame.
     const int minuteOfDay = timeinfo.tm_hour * 60 + timeinfo.tm_min;
     const std::string userName = nameProvider_();
-    if (minuteOfDay == lastRenderedMinute_ && userName == lastRenderedName_) {
+    const bool weatherFrameDue = weatherView_ && steadyNow - lastWeatherFrame_ >= kWeatherFrameTime;
+    if (minuteOfDay == lastRenderedMinute_ && userName == lastRenderedName_ && !weatherFrameDue) {
         return;
     }
     lastRenderedMinute_ = minuteOfDay;
@@ -470,11 +473,42 @@ void MatrixDisplay::renderClock()
     rgb_matrix::DrawText(offscreen_, font4x6_, 0, 13, dayColor_, nullptr, formatTime(timeinfo, "%A").c_str(), 0);
     rgb_matrix::DrawText(offscreen_, font6x12_, 0, 21, dateColor_, nullptr, formatTime(timeinfo, "%d.%m").c_str(), 0);
 
+    if (weatherView_) {
+        lastWeatherFrame_ = steadyNow;
+        const double seconds = std::chrono::duration<double>(steadyNow - weatherStart_).count();
+        weatherView_->draw(*offscreen_, weather_->latest(), timeinfo, seconds, userName.empty());
+    }
+
     if (!userName.empty()) {
         rgb_matrix::DrawText(offscreen_, font6x12_, 0, 29, usernameColor_, nullptr, userName.c_str(), 0);
     }
 
     offscreen_ = matrix_->SwapOnVSync(offscreen_);
+}
+
+void MatrixDisplay::startWeather()
+{
+    if (!config_.getBool("weather.weatherforecast", false)) {
+        return;
+    }
+    const auto location = readWeatherLocation(config_);
+    if (!location) {
+        std::cerr << "Config warning: 'weather.weatherlocation' is missing or invalid, e.g. \"50.11, 8.68\"; "
+                  << "continuing without weather forecast" << std::endl;
+        return;
+    }
+    if (!WeatherView::fits(matrix_->width(), matrix_->height())) {
+        std::cerr << "Warning: the LED matrix is too small for the weather forecast" << std::endl;
+        return;
+    }
+    weather_ = std::make_unique<WeatherService>(*location, kWeatherUpdateInterval);
+    weatherView_ = std::make_unique<WeatherView>(font6x12_, font4x6_, readWeatherPageSeconds(config_));
+    weatherStart_ = std::chrono::steady_clock::now();
+    std::ostringstream position; // own stream: std::cout may still have the number format of another message
+    position << std::fixed << std::setprecision(2) << location->latitude << ", longitude " << location->longitude;
+    std::cout << "Weather: forecast from open-meteo.com for latitude " << position.str() << ", every "
+              << kWeatherUpdateInterval.count() << " min" << std::endl;
+    weather_->start();
 }
 
 bool MatrixDisplay::start()
@@ -555,6 +589,10 @@ bool MatrixDisplay::start()
         // Finer tick so per-frame GIF delays (typically 50 ms) are honoured; unchanged frames are skipped.
         intervalMs_ = kAnimationTickMs;
     }
+    startWeather();
+    if (weatherView_) {
+        intervalMs_ = std::min(intervalMs_, kAnimationTickMs);
+    }
 
     // Force the first tick after (re)start to draw, even within the same minute.
     lastRenderedMinute_ = -1;
@@ -605,6 +643,8 @@ void MatrixDisplay::stop()
     if (displayThread_.joinable()) {
         displayThread_.join();
     }
+    weatherView_.reset();
+    weather_.reset(); // cancels a running download
     if (matrix_) {
         matrix_->Clear();
         delete matrix_;

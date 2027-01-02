@@ -10,6 +10,7 @@
 # - OpenCV for computer vision tasks
 # - OpenSSL for encryption and TLS support
 # - mosquitto for MQTT communication
+# - libcurl for the weather forecast
 # - Boost libraries for threading and chrono functionalities
 # via FetchContent:
 # - tomlplusplus for TOML parsing from https://github.com/marzer/tomlplusplus
@@ -38,6 +39,8 @@ add_executable(${EXE_NAME}
     matrix_display.cpp
     gif_animation.cpp
     solar.cpp
+    weather.cpp
+    weather_view.cpp
 )
 
 
@@ -63,6 +66,9 @@ message(STATUS "GraphicsMagick++: ${GM_LIBRARY} (includes ${GM_INCLUDE_DIR})")
 
 # Find OpenSSL for encryption/TLS
 find_package(OpenSSL REQUIRED)
+
+# Find libcurl, used to download the weather forecast (and by tgbot-cpp)
+find_package(CURL REQUIRED)
 
 # Find mosquitto (typically a system library on Linux/RPi)
 # We use find_library as mosquitto may not provide a config file for find_package
@@ -238,6 +244,7 @@ target_link_libraries(${EXE_NAME} PRIVATE
   ${MOSQUITTO_LIB}
     OpenSSL::SSL 
     OpenSSL::Crypto
+    CURL::libcurl
   ${OpenCV_LIBS}
     ${BOOST_THREAD_LIB}
     ${BOOST_CHRONO_LIB}
@@ -266,16 +273,23 @@ add_executable(smartdoorF455_unit_tests
     ${CMAKE_SOURCE_DIR}/tests/unit_tests.cpp
     solar.cpp
     config.cpp
+    weather.cpp
+    weather_view.cpp
 )
+add_dependencies(smartdoorF455_unit_tests rpi_rgbmatrix_ep)
 target_include_directories(smartdoorF455_unit_tests PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${tomlplusplus_SOURCE_DIR}/include"
     "${tomlplusplus_SOURCE_DIR}/single_include"
     "${RealSenseID_SOURCE_DIR}/include"
+    "${RPI_RGB_LED_MATRIX_SOURCE_DIR}/include"
+    ${BOOST_INCLUDE_DIR}
 )
 target_link_libraries(smartdoorF455_unit_tests PRIVATE
     tomlplusplus::tomlplusplus
     rsid
+    ${RGBMATRIX_FINAL}
+    CURL::libcurl
 )
 target_compile_options(smartdoorF455_unit_tests PRIVATE -Wall -Wextra)
-add_test(NAME smartdoorF455_unit_tests COMMAND smartdoorF455_unit_tests)
+add_test(NAME smartdoorF455_unit_tests COMMAND smartdoorF455_unit_tests WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})

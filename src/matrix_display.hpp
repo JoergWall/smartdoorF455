@@ -6,7 +6,7 @@
  *
  * The MatrixDisplay class initializes the LED panel, renders the clock and user
  * information and provides a safe no-op fallback when the hardware is unavailable.
- * All drawing (clock and animated GIFs) happens on one dedicated display thread;
+ * All drawing (clock, weather and animated GIFs) happens on one dedicated display thread;
  * the public trigger methods only update request state and return immediately.
  */
 
@@ -23,6 +23,8 @@
 #include "config.hpp"
 #include "gif_animation.hpp"
 #include "solar.hpp"
+#include "weather.hpp"
+#include "weather_view.hpp"
 #include "graphics.h"
 #include "led-matrix.h"
 #include <ctime>
@@ -85,7 +87,8 @@ private:
     void displayLoop();
     void render();
     void renderAnimation(std::chrono::steady_clock::time_point now);
-    void renderClock();
+    void renderClock(std::chrono::steady_clock::time_point now);
+    void startWeather();
     void requestAnimation(RequestKind kind, const std::string& overlayName);
     void applyPendingRequests();
     void maybeStartIdleAnimation(std::chrono::steady_clock::time_point now);
@@ -119,6 +122,12 @@ private:
     int intervalMs_ = 100;
     int lastRenderedMinute_ = -1;      // minute-of-day of the last drawn frame (-1 = nothing drawn yet)
     std::string lastRenderedName_;     // user name shown in the last drawn frame
+
+    // Weather below the clock (optional, weather.weatherforecast). Both are set in start() or empty.
+    std::unique_ptr<WeatherService> weather_;
+    std::unique_ptr<WeatherView> weatherView_;
+    std::chrono::steady_clock::time_point weatherStart_{};
+    std::chrono::steady_clock::time_point lastWeatherFrame_{}; // display thread only
 
     // Animated GIF feedback (optional, matrix_options.animated_gif).
     bool animatedGifEnabled_ = false;

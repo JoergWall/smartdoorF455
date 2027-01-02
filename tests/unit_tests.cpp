@@ -1,16 +1,23 @@
 #include "config.hpp"
 #include "presence_trigger.hpp"
 #include "solar.hpp"
+#include "weather.hpp"
+#include "weather_view.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
 #include <ctime>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
+
+#include <unistd.h>
 
 namespace {
 
@@ -258,6 +265,243 @@ void testPresenceTrigger()
     }
 }
 
+bool loadWeatherSection(Config& config, const std::string& content)
+{
+    const std::string path = "/tmp/smartdoor_weather_test_" + std::to_string(::getpid()) + ".toml";
+    std::ofstream(path) << "[weather]\n" << content << "\n";
+    std::string error;
+    const bool loaded = config.loadFile(path, error);
+    std::remove(path.c_str());
+    return loaded;
+}
+
+void testWeatherPageTime()
+{
+    const std::vector<std::pair<std::string, double>> cases = {
+        {"", 6.0}, {"weatherpagetime = 10", 10.0}, {"weatherpagetime = 2.5", 2.5}, {"weatherpagetime = \"8\"", 8.0},
+        {"weatherpagetime = 2", 2.0}, {"weatherpagetime = 3600", 3600.0},
+        // out of range or not a number: default
+        {"weatherpagetime = 0", 6.0}, {"weatherpagetime = -5", 6.0}, {"weatherpagetime = 1.9", 6.0},
+        {"weatherpagetime = 3601", 6.0}, {"weatherpagetime = nan", 6.0}, {"weatherpagetime = \"fast\"", 6.0}};
+    for (const auto& [content, expected] : cases) {
+        Config config;
+        const bool loaded = loadWeatherSection(config, content);
+        const double seconds = readWeatherPageSeconds(config);
+        check(loaded && seconds == expected, "weather page time: '" + content + "'", std::to_string(seconds));
+    }
+}
+
+void testGeoPoint()
+{
+    const auto near = [](const std::optional<GeoPoint>& p, double lat, double lon) {
+        return p && std::fabs(p->latitude - lat) < 1e-4 && std::fabs(p->longitude - lon) < 1e-4;
+    };
+    check(near(parseGeoPoint("50.1109, 8.6821"), 50.1109, 8.6821), "location: decimal degrees");
+    check(near(parseGeoPoint("50.1109° N, 8.6821° E"), 50.1109, 8.6821), "location: decimal degrees with letters");
+    check(near(parseGeoPoint("50° 06′ 39″ N, 8° 40′ 56″ E"), 50.11083, 8.68222), "location: degrees, minutes, seconds");
+    check(near(parseGeoPoint("50°6'39\"N 8°40'56\"O"), 50.11083, 8.68222), "location: plain quotes and German O for east");
+    check(near(parseGeoPoint("50 6 39, 8 40 56"), 50.11083, 8.68222), "location: degrees, minutes, seconds without letters");
+    check(near(parseGeoPoint("N 50.5 E 8.25"), 50.5, 8.25), "location: letters first");
+    check(near(parseGeoPoint("8.25 E, 50.5 N"), 50.5, 8.25), "location: longitude first");
+    check(near(parseGeoPoint("-33.8688, -70.5"), -33.8688, -70.5), "location: negative degrees");
+    check(near(parseGeoPoint("33° 30′ S, 70° 15′ W"), -33.5, -70.25), "location: south and west");
+    for (const char* text : {"", "Frankfurt", "50.1", "50.1, 8.6, 3", "91, 8", "50, 181", "50° 60′ N, 8° E", "50 N, 8 N",
+                             "50 N", "-50 N, 8 E", "50.1.1, 8", "50,1109° N, 8,6821° E", "50 N 8 E 3", "nan, 8"}) {
+        check(!parseGeoPoint(text), std::string("location: rejects '") + text + "'");
+    }
+
+    const auto fromToml = [](const std::string& value) -> std::optional<GeoPoint> {
+        Config config;
+        return loadWeatherSection(config, value) ? readWeatherLocation(config) : std::nullopt;
+    };
+    check(near(fromToml("weatherlocation = \"50.1° N, 8.6° E\""), 50.1, 8.6), "location: text in config");
+    check(near(fromToml("weatherlocation = [50.1, 8]"), 50.1, 8.0), "location: array in config");
+    for (const char* value : {"", "weatherlocation = 50.1", "weatherlocation = [50.1]", "weatherlocation = [50.1, 8.6, 1.0]",
+                              "weatherlocation = [95.0, 8.6]", "weatherlocation = [\"a\", \"b\"]", "weatherlocation = [nan, 8.6]"}) {
+        check(!fromToml(value), std::string("location: rejects config '") + value + "'");
+    }
+}
+
+const char* const kWeatherAnswer = R"({"current":{"time":"2027-01-02T09:45","temperature_2m":-1.7,"weather_code":73,"wind_speed_10m":19.5,"is_day":0},
+    "daily":{"time":["2027-01-02","2027-01-03"],"weather_code":[95,3],"temperature_2m_max":[4.2,-0.4],"temperature_2m_min":[0.9,-12.0],
+    "precipitation_probability_max":[100,null],"wind_speed_10m_max":[25.2,113.5]}})";
+
+void testWeatherReport()
+{
+    std::string error;
+    const auto report = parseWeatherReport(kWeatherAnswer, error);
+    check(report.has_value(), "weather: answer is parsed", error);
+    if (report) {
+        check(report->kind == WeatherKind::Snow && !report->isDay && report->temperature == -1.7 && report->windSpeed == 19.5,
+              "weather: current values");
+        check(report->days.size() == 2 && report->days[0].kind == WeatherKind::Thunderstorm && report->days[0].temperatureMax == 4.2 &&
+                  report->days[1].temperatureMin == -12.0 && report->days[1].windMax == 113.5,
+              "weather: daily values");
+        check(report->days[0].precipitationProbability == 100 && !report->days[1].precipitationProbability,
+              "weather: precipitation probability may be missing");
+    }
+    std::string reason;
+    check(!parseWeatherReport(R"({"error":true,"reason":"Latitude must be in range"})", reason) && reason == "Latitude must be in range",
+          "weather: reason of a rejected request", reason);
+    for (const char* text : {"", "<html>", "{}", "[]", R"({"current":{"temperature_2m":null}})"}) {
+        std::string problem;
+        check(!parseWeatherReport(text, problem) && !problem.empty(), std::string("weather: rejects '") + text + "'");
+    }
+    std::string shorter = kWeatherAnswer;
+    shorter.replace(shorter.find("[95,3]"), 6, "[95]");
+    check(!parseWeatherReport(shorter, error), "weather: rejects incomplete days");
+
+    const std::string url = weatherRequestUrl({50.110924, -8.682127});
+    check(url.find("latitude=50.11&longitude=-8.68&") != std::string::npos, "weather: position in the request is rounded", url);
+    check(weatherKindFromWmoCode(0) == WeatherKind::Clear && weatherKindFromWmoCode(2) == WeatherKind::PartlyCloudy &&
+              weatherKindFromWmoCode(3) == WeatherKind::Overcast && weatherKindFromWmoCode(45) == WeatherKind::Fog &&
+              weatherKindFromWmoCode(53) == WeatherKind::Drizzle && weatherKindFromWmoCode(81) == WeatherKind::Rain &&
+              weatherKindFromWmoCode(82) == WeatherKind::HeavyRain && weatherKindFromWmoCode(86) == WeatherKind::Snow &&
+              weatherKindFromWmoCode(99) == WeatherKind::Thunderstorm && weatherKindFromWmoCode(1234) == WeatherKind::Overcast,
+          "weather: WMO codes");
+}
+
+// Canvas in memory that notices drawing outside of the allowed area.
+class TestCanvas : public rgb_matrix::Canvas
+{
+public:
+    TestCanvas(int width, int height) : width_(width), height_(height), pixels(static_cast<std::size_t>(width * height * 3)) {}
+    int width() const override { return width_; }
+    int height() const override { return height_; }
+    void SetPixel(int x, int y, uint8_t red, uint8_t green, uint8_t blue) override
+    {
+        if (x < 0 || y < 0 || x >= width_ || y >= height_) {
+            if (red || green || blue) {
+                ++outside;
+            }
+            return;
+        }
+        const std::size_t index = static_cast<std::size_t>(y * width_ + x) * 3;
+        pixels[index] = red;
+        pixels[index + 1] = green;
+        pixels[index + 2] = blue;
+    }
+    void Clear() override { Fill(0, 0, 0); }
+    void Fill(uint8_t red, uint8_t green, uint8_t blue) override
+    {
+        for (std::size_t i = 0; i < pixels.size(); i += 3) {
+            pixels[i] = red;
+            pixels[i + 1] = green;
+            pixels[i + 2] = blue;
+        }
+    }
+    bool empty(int left, int top, int right, int bottom) const
+    {
+        for (int y = top; y < bottom; ++y) {
+            for (int x = left * 3; x < right * 3; ++x) {
+                if (pixels[static_cast<std::size_t>(y * width_ * 3 + x)] != 0) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+private:
+    int width_;
+    int height_;
+
+public:
+    std::vector<uint8_t> pixels;
+    int outside = 0;
+};
+
+void testWeatherView()
+{
+    rgb_matrix::Font large;
+    rgb_matrix::Font small;
+    if (!large.LoadFont("fonts/6x12.bdf") || !small.LoadFont("fonts/4x6.bdf")) {
+        check(false, "weather view: fonts are loaded (run from the project directory)");
+        return;
+    }
+    const WeatherView view(large, small, kDefaultWeatherPageSeconds);
+    check(WeatherView::fits(32, 64) && WeatherView::fits(64, 32) && !WeatherView::fits(32, 32), "weather view: supported sizes");
+
+    std::tm noon{};
+    noon.tm_year = 127;
+    noon.tm_mday = 2;
+    noon.tm_hour = 12;
+    for (int kind = 0; kind <= static_cast<int>(WeatherKind::Thunderstorm); ++kind) {
+        for (const bool day : {true, false}) {
+            WeatherReport report;
+            report.kind = static_cast<WeatherKind>(kind);
+            report.isDay = day;
+            report.temperature = -12.4;
+            report.windSpeed = kind * 15.0;
+            report.days.push_back({"2027-01-02", report.kind, -10.0, -15.0, 120.0, 100});
+            for (const bool portrait : {true, false}) {
+                TestCanvas canvas(portrait ? 32 : 64, portrait ? 64 : 32);
+                std::vector<uint8_t> previous;
+                int longestPause = 0;
+                int pause = 0;
+                bool clockFree = true;
+                const int frames = portrait ? 200 : 40;
+                const double frameTime = portrait ? 0.1 : 0.5; // 20 s, both pages
+                for (int frame = 0; frame < frames; ++frame) {
+                    canvas.Clear();
+                    view.draw(canvas, report, noon, 1.0e6 + frame * frameTime, true);
+                    clockFree = clockFree && canvas.empty(0, 0, 32, 22);
+                    pause = canvas.pixels == previous ? pause + 1 : 0;
+                    longestPause = std::max(longestPause, pause);
+                    previous = canvas.pixels;
+                }
+                const std::string name = "weather view: kind " + std::to_string(kind) + (day ? " day" : " night") + (portrait ? " portrait" : " landscape");
+                check(longestPause <= 1, name + " keeps moving", std::to_string(longestPause) + " equal frames");
+                check(canvas.outside == 0 && clockFree, name + " stays in its area", std::to_string(canvas.outside) + " pixels outside");
+            }
+        }
+    }
+
+    // The forecast page shows the day that matters: today, and the next day in the evening.
+    WeatherReport report;
+    report.days.push_back({"2026-12-31", WeatherKind::Clear, 20.0, 10.0, 5.0, std::nullopt});
+    report.days.push_back({"2027-01-01", WeatherKind::Snow, -5.0, -9.0, 5.0, std::nullopt});
+    const auto frameAt = [&](int month, int dayOfMonth, int hour, double seconds) {
+        std::tm time{};
+        time.tm_year = month == 11 ? 126 : 127;
+        time.tm_mon = month;
+        time.tm_mday = dayOfMonth;
+        time.tm_hour = hour;
+        TestCanvas canvas(32, 64);
+        view.draw(canvas, report, time, seconds, false);
+        return canvas.pixels;
+    };
+    check(frameAt(11, 31, 19, 8.0) != frameAt(11, 31, 20, 8.0), "weather view: next day from 20:00 on");
+    check(frameAt(11, 31, 20, 8.0) == frameAt(0, 1, 8, 8.0), "weather view: next day across the turn of the year");
+    check(frameAt(0, 1, 21, 8.0) == frameAt(0, 2, 8, 8.0), "weather view: only the current weather without a matching day");
+
+    // The label tells the page. Measure when it changes for the first time.
+    report.days[0].date = "2027-01-02";
+    for (const double pageSeconds : {6.0, 2.0, 15.0}) {
+        const WeatherView timed(large, small, pageSeconds);
+        const auto label = [&](double seconds) {
+            TestCanvas canvas(32, 64);
+            timed.draw(canvas, report, noon, seconds, true);
+            std::vector<bool> lit;
+            for (std::size_t i = 23 * 32 * 3; i < 31 * 32 * 3; ++i) {
+                lit.push_back(canvas.pixels[i] != 0);
+            }
+            return lit;
+        };
+        const auto current = label(pageSeconds * 0.5);
+        check(current == label(pageSeconds - 0.3) && current != label(pageSeconds + 0.3) &&
+                  label(pageSeconds + 0.3) == label(2.0 * pageSeconds - 0.3) && current == label(2.0 * pageSeconds + 0.3),
+              "weather view: page changes after " + std::to_string(static_cast<int>(pageSeconds)) + " s");
+    }
+
+    TestCanvas waiting(32, 64);
+    view.draw(waiting, std::nullopt, noon, 1.0, true);
+    const auto first = waiting.pixels;
+    waiting.Clear();
+    view.draw(waiting, std::nullopt, noon, 1.3, true);
+    check(first != waiting.pixels && waiting.outside == 0, "weather view: waiting animation moves");
+}
+
 } // namespace
 
 int main()
@@ -265,6 +509,10 @@ int main()
     testSolar();
     testConfig();
     testPresenceTrigger();
+    testGeoPoint();
+    testWeatherReport();
+    testWeatherPageTime();
+    testWeatherView();
     if (g_failures > 0) {
         std::cerr << g_failures << " test(s) FAILED" << std::endl;
         return 1;
